@@ -549,7 +549,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
     // 1. Instant synchronous check in O(1): Reject immediately if already in batch OR currently in FIFO queue OR in flight
     if (_scannedSerialSet.contains(cleanSerial) ||
         _scanQueue.contains(cleanSerial) ||
-        _inFlightSerials.contains(cleanSerial)) {
+        _scannedItems.any((item) => item.serialNumber == cleanSerial)) {
       HapticFeedback.heavyImpact();
       SoundService().playErrorSound();
       _showToast('Duplicate: Serial "$cleanSerial" already in batch', const Color(0xFFE11D48));
@@ -4239,8 +4239,9 @@ class _OutwardScreenState extends State<OutwardScreen> {
                     );
                   }),
 
-                  // Add / Switch Model Chip
+                  // Switch / Add Model Chip
                   ActionChip(
+                    focusNode: FocusNode(canRequestFocus: false, skipTraversal: true),
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     avatar: Icon(Icons.add, size: context.isLandscapeTablet ? 13 : (context.isTablet ? 16 : 14), color: const Color(0xFF4F46E5)),

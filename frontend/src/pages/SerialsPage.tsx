@@ -174,15 +174,9 @@ export const SerialsPage: React.FC = () => {
   // Paginated Serials list for current page
   const filteredSerials = serials;
 
-  const inwardCount = totalCounts.inward || serials.filter((s) => s.flow_type === "inward").length;
-  const outwardCount = totalCounts.outward || serials.filter((s) => s.flow_type === "outward").length;
-  const attentionCount = totalCounts.damaged || serials.filter(
-    (s) =>
-      s.is_damaged ||
-      s.is_dispatched_damaged ||
-      ["damaged", "under_repair", "lost"].includes(s.status) ||
-      Boolean(s.flag_reason?.toLowerCase().includes("damage"))
-  ).length;
+  const inwardCount = totalCounts.inward;
+  const outwardCount = totalCounts.outward;
+  const attentionCount = totalCounts.damaged;
 
   const getActiveTotal = () => {
     if (searchQuery.trim()) {

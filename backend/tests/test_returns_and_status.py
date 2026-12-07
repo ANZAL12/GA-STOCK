@@ -141,3 +141,92 @@ async def test_returns_and_status_flow():
         # Verify stock decreased by 1
         curr_stock = (await client.get(f"/api/v1/products/{tv_id}", headers=staff_headers)).json()["current_stock_qty"]
         assert curr_stock == after_stock - 1
+
+
+@pytest.mark.asyncio
+async def test_serials_unified_pagination_across_tracked_and_unmatched():
+    """
+    Verify /api/v1/serials pagination aligns across tracked + active unmatched serials
+    on every page (not just offset=0) and excludes cancelled unmatched rows from total counts.
+    """
+    run_id = uuid.uuid4().hex[:6]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        admin_res = await client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@12345"})
+        assert admin_res.status_code == 200
+        headers = {"Authorization": f"Bearer {admin_res.json()['access_token']}"}
+
+        prod_id = (await client.get("/api/v1/products?limit=5", headers=headers)).json()[0]["id"]
+        shop_id = (await client.get("/api/v1/shops?limit=5", headers=headers)).json()[0]["id"]
+
+        # Create 2 tracked serials + 3 active unmatched serials + 2 cancelled unmatched serials
+        tracked_sns = [f"PAG-TRK-{run_id}-{i}" for i in range(2)]
+        unmatched_active_sns = [f"PAG-UNM-{run_id}-{i}" for i in range(3)]
+        unmatched_cancel_sns = [f"PAG-CAN-{run_id}-{i}" for i in range(2)]
+
+        inw = await client.post(
+            "/api/v1/inward/batches",
+            json={"product_id": prod_id, "invoice_reference": f"INV-PAG-{run_id}", "serials": tracked_sns},
+            headers=headers,
+        )
+        assert inw.status_code == 201
+
+        out_act = await client.post(
+            "/api/v1/outward/batches",
+            json={
+                "shop_id": shop_id,
+                "product_id": prod_id,
+                "bill_number": f"BILL-PAG-ACT-{run_id}",
+                "serials": [{"serial_number": s, "confirmed_warning": True} for s in unmatched_active_sns],
+            },
+            headers=headers,
+        )
+        assert out_act.status_code == 201
+
+        out_can = await client.post(
+            "/api/v1/outward/batches",
+            json={
+                "shop_id": shop_id,
+                "product_id": prod_id,
+                "bill_number": f"BILL-PAG-CAN-{run_id}",
+                "serials": [{"serial_number": s, "confirmed_warning": True} for s in unmatched_cancel_sns],
+            },
+            headers=headers,
+        )
+        assert out_can.status_code == 201
+        cancel_res = await client.post(
+            f"/api/v1/outward/bills/BILL-PAG-CAN-{run_id}/cancel",
+            json={"reason": "Test pagination count"},
+            headers=headers,
+        )
+        assert cancel_res.status_code == 200
+
+        # Query paginated with limit=2 across all pages for this run_id
+        collected = []
+        reported_total = None
+        for page_idx in range(3):  # offsets 0, 2, 4 -> total 5 active items
+            page_res = await client.get(
+                f"/api/v1/serials?q={run_id}&limit=2&offset={page_idx * 2}",
+                headers=headers,
+            )
+            assert page_res.status_code == 200
+            data = page_res.json()
+            if reported_total is None:
+                reported_total = data["total"]
+            assert len(data["items"]) > 0, f"Page {page_idx + 1} unexpectedly returned 0 items"
+            collected.extend([it["serial_number"] for it in data["items"]])
+
+        assert reported_total == 5
+        assert len(collected) == 5
+        for s in tracked_sns + unmatched_active_sns:
+            assert s in collected
+        for s in unmatched_cancel_sns:
+            assert s not in collected
+
+        # Also check unfiltered pagination on the very last page using total
+        full_p1 = (await client.get("/api/v1/serials?limit=2&offset=0", headers=headers)).json()
+        global_total = full_p1["total"]
+        assert global_total >= 5
+        last_offset = ((global_total - 1) // 2) * 2
+        last_page = (await client.get(f"/api/v1/serials?limit=2&offset={last_offset}", headers=headers)).json()
+        assert len(last_page["items"]) > 0, "Final page calculated from total must not be empty"

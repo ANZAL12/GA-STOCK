@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 import openpyxl
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
@@ -131,6 +131,7 @@ async def list_serials(
     # 3. Unmatched outward lines query (pre-go-live dispatches not in serial_numbers)
     unm_query = (
         select(
+            OutwardLine.id.label("unm_id"),
             OutwardLine.serial_text.label("serial_text"),
             OutwardLine.created_at.label("created_at"),
             OutwardLine.transaction_date.label("outward_date"),
@@ -157,76 +158,140 @@ async def list_serials(
         )
     )
 
-    # SQL-level flow filtering for high speed at scale
-    run_unm = True
+    # Lightweight unified key pagination across tracked + unmatched serials so every page
+    # (Page 1, Page 13, Page 14, ...) aligns seamlessly with total counts.
+    run_unm = flow != "inward"
+    has_search = bool(q and q.strip())
+
+    if has_search:
+        term = f"%{q.strip()}%"
+        tracked_keys_q = (
+            select(
+                literal(1).label("src"),
+                SerialNumber.id.label("row_id"),
+                SerialNumber.created_at.label("sort_ts"),
+            )
+            .join(Product, SerialNumber.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
+            .outerjoin(Shop, SerialNumber.last_shop_id == Shop.id)
+            .outerjoin(inward_subq, inward_subq.c.serial_number_id == SerialNumber.id)
+            .outerjoin(outward_subq, outward_subq.c.serial_number_id == SerialNumber.id)
+            .where(
+                or_(
+                    SerialNumber.serial_number.ilike(term),
+                    Product.model.ilike(term),
+                    Product.brand.ilike(term),
+                    Product.name.ilike(term),
+                    Category.name.ilike(term),
+                    Shop.name.ilike(term),
+                    Shop.city.ilike(term),
+                    outward_subq.c.outward_bill_no.ilike(term),
+                    outward_subq.c.outward_ref.ilike(term),
+                    inward_subq.c.inward_ref.ilike(term),
+                )
+            )
+        )
+    else:
+        tracked_keys_q = select(
+            literal(1).label("src"),
+            SerialNumber.id.label("row_id"),
+            SerialNumber.created_at.label("sort_ts"),
+        )
+        if flow == "damaged":
+            tracked_keys_q = tracked_keys_q.outerjoin(
+                outward_subq, outward_subq.c.serial_number_id == SerialNumber.id
+            )
+
     if flow == "inward":
-        tracked_query = tracked_query.where(SerialNumber.status != SerialStatus.dispatched)
-        run_unm = False
+        tracked_keys_q = tracked_keys_q.where(SerialNumber.status != SerialStatus.dispatched)
     elif flow == "outward":
-        tracked_query = tracked_query.where(SerialNumber.status == SerialStatus.dispatched)
+        tracked_keys_q = tracked_keys_q.where(SerialNumber.status == SerialStatus.dispatched)
     elif flow == "damaged":
-        tracked_query = tracked_query.where(
+        tracked_keys_q = tracked_keys_q.where(
             or_(
                 SerialNumber.status.in_([SerialStatus.damaged, SerialStatus.under_repair, SerialStatus.lost]),
                 outward_subq.c.outward_is_flagged == True,
             )
         )
-        unm_query = unm_query.where(OutwardLine.is_flagged_for_review == True)
 
-    # SQL-level search term filtering for high speed at scale
-    if q and q.strip():
-        term = f"%{q.strip().lower()}%"
-        tracked_query = tracked_query.where(
-            or_(
-                func.lower(SerialNumber.serial_number).like(term),
-                func.lower(Product.model).like(term),
-                func.lower(Product.brand).like(term),
-                func.lower(Product.name).like(term),
-                func.lower(Category.name).like(term),
-                func.lower(Shop.name).like(term),
-                func.lower(Shop.city).like(term),
-                func.lower(outward_subq.c.outward_bill_no).like(term),
-                func.lower(outward_subq.c.outward_ref).like(term),
-                func.lower(inward_subq.c.inward_ref).like(term),
-            )
-        )
-        if run_unm:
-            unm_query = unm_query.where(
-                or_(
-                    func.lower(OutwardLine.serial_text).like(term),
-                    func.lower(Product.model).like(term),
-                    func.lower(Product.brand).like(term),
-                    func.lower(Product.name).like(term),
-                    func.lower(Category.name).like(term),
-                    func.lower(Shop.name).like(term),
-                    func.lower(Shop.city).like(term),
-                    func.lower(OutwardBatch.bill_number).like(term),
-                    func.lower(OutwardBatch.delivery_reference).like(term),
+    if run_unm:
+        if has_search:
+            term = f"%{q.strip()}%"
+            unm_keys_q = (
+                select(
+                    literal(2).label("src"),
+                    OutwardLine.id.label("row_id"),
+                    OutwardLine.created_at.label("sort_ts"),
+                )
+                .join(Product, OutwardLine.product_id == Product.id)
+                .outerjoin(Category, Product.category_id == Category.id)
+                .join(Shop, OutwardLine.shop_id == Shop.id)
+                .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
+                .where(
+                    OutwardLine.serial_number_id.is_(None),
+                    OutwardLine.is_cancelled == False,
+                    OutwardBatch.is_cancelled == False,
+                    or_(
+                        OutwardLine.serial_text.ilike(term),
+                        Product.model.ilike(term),
+                        Product.brand.ilike(term),
+                        Product.name.ilike(term),
+                        Category.name.ilike(term),
+                        Shop.name.ilike(term),
+                        Shop.city.ilike(term),
+                        OutwardBatch.bill_number.ilike(term),
+                        OutwardBatch.delivery_reference.ilike(term),
+                    ),
                 )
             )
+        else:
+            unm_keys_q = (
+                select(
+                    literal(2).label("src"),
+                    OutwardLine.id.label("row_id"),
+                    OutwardLine.created_at.label("sort_ts"),
+                )
+                .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
+                .where(
+                    OutwardLine.serial_number_id.is_(None),
+                    OutwardLine.is_cancelled == False,
+                    OutwardBatch.is_cancelled == False,
+                )
+            )
+        if flow == "damaged":
+            unm_keys_q = unm_keys_q.where(OutwardLine.is_flagged_for_review == True)
+        unified_q = union_all(tracked_keys_q, unm_keys_q).alias("u")
+    else:
+        unified_q = tracked_keys_q.alias("u")
 
     active_search_total = None
-    if q and q.strip():
-        tracked_cnt = (await db.execute(select(func.count()).select_from(tracked_query.subquery()))).scalar() or 0
-        if run_unm:
-            unm_cnt = (await db.execute(select(func.count()).select_from(unm_query.subquery()))).scalar() or 0
-            active_search_total = tracked_cnt + unm_cnt
-        else:
-            active_search_total = tracked_cnt
+    if has_search:
+        active_search_total = (await db.execute(select(func.count()).select_from(unified_q))).scalar() or 0
 
-    # Apply ordering and pagination
-    if not run_unm:
-        tracked_query = tracked_query.order_by(SerialNumber.created_at.desc()).offset(offset).limit(limit)
-        tracked_rows = (await db.execute(tracked_query)).all()
-        unm_rows = []
-    else:
-        if offset == 0:
-            unm_query = unm_query.order_by(OutwardLine.created_at.desc()).limit(limit)
-            unm_rows = (await db.execute(unm_query)).all()
-        else:
-            unm_rows = []
-        tracked_query = tracked_query.order_by(SerialNumber.created_at.desc()).offset(offset).limit(limit)
-        tracked_rows = (await db.execute(tracked_query)).all()
+    page_keys = (
+        await db.execute(
+            select(unified_q.c.src, unified_q.c.row_id)
+            .order_by(unified_q.c.sort_ts.desc(), unified_q.c.row_id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+    ).all()
+
+    tracked_ids = [pk.row_id for pk in page_keys if pk.src == 1]
+    unm_ids = [pk.row_id for pk in page_keys if pk.src == 2]
+
+    tracked_rows = (
+        (await db.execute(tracked_query.where(SerialNumber.id.in_(tracked_ids)))).all()
+        if tracked_ids
+        else []
+    )
+    unm_rows = (
+        (await db.execute(unm_query.where(OutwardLine.id.in_(unm_ids)))).all()
+        if unm_ids
+        else []
+    )
+    tracked_by_id = {r.sn_id: r for r in tracked_rows}
+    unm_by_id = {r.unm_id: r for r in unm_rows}
 
     # 4. Targeted damaged history check ONLY for the serials on this page (avoids scanning entire table)
     candidate_sn_ids = [r.sn_id for r in tracked_rows if r.sn_id]
@@ -257,13 +322,7 @@ async def list_serials(
         damaged_sn_ids = {row[0] for row in damaged_hist_rows if row[0] is not None}
         damaged_sn_texts = {row[1] for row in damaged_hist_rows if row[1]}
 
-    items: list[SerialListItem] = []
-    seen_serials = set()
-
-    for r in tracked_rows:
-        if r.sn_text.lower() in seen_serials:
-            continue
-        seen_serials.add(r.sn_text.lower())
+    def _to_tracked_item(r) -> SerialListItem:
         is_dispatched = (r.sn_status == SerialStatus.dispatched)
         flow_type = "outward" if is_dispatched else "inward"
 
@@ -298,35 +357,31 @@ async def list_serials(
             s_name = r.shop_name if r.sn_status != SerialStatus.available else None
             s_city = r.shop_city if r.sn_status != SerialStatus.available else None
 
-        items.append(
-            SerialListItem(
-                serial_number=r.sn_text,
-                serial_number_id=r.sn_id,
-                brand=r.prod_brand,
-                model=r.prod_model,
-                product_name=r.prod_name,
-                category_name=r.cat_name,
-                status=r.sn_status.value,
-                status_label=s_label,
-                flow_type=flow_type,
-                transaction_date=t_date,
-                created_at=ts,
-                shop_name=s_name,
-                shop_city=s_city,
-                reference=ref,
-                bill_number=bill_no,
-                delivery_reference=deliv_ref,
-                is_matched=True,
-                unit_type=r.sn_unit_type or r.outward_unit_type,
-                is_damaged=is_damaged,
-                is_dispatched_damaged=is_dispatched_damaged,
-                flag_reason=flag_r,
-            )
+        return SerialListItem(
+            serial_number=r.sn_text,
+            serial_number_id=r.sn_id,
+            brand=r.prod_brand,
+            model=r.prod_model,
+            product_name=r.prod_name,
+            category_name=r.cat_name,
+            status=r.sn_status.value,
+            status_label=s_label,
+            flow_type=flow_type,
+            transaction_date=t_date,
+            created_at=ts,
+            shop_name=s_name,
+            shop_city=s_city,
+            reference=ref,
+            bill_number=bill_no,
+            delivery_reference=deliv_ref,
+            is_matched=True,
+            unit_type=r.sn_unit_type or r.outward_unit_type,
+            is_damaged=is_damaged,
+            is_dispatched_damaged=is_dispatched_damaged,
+            flag_reason=flag_r,
         )
 
-    for r in unm_rows:
-        if r.serial_text.lower() in seen_serials:
-            continue
+    def _to_unmatched_item(r) -> SerialListItem:
         bill_no = (r.outward_bill_no or "").strip() or None
         deliv_ref = (r.outward_ref or "").strip() or None
         ref = bill_no if bill_no else deliv_ref
@@ -334,40 +389,55 @@ async def list_serials(
         has_dmg_hist = r.serial_text.lower() in damaged_sn_texts
         unm_damaged = ("damage" in flag_r.lower()) or has_dmg_hist
 
-        items.append(
-            SerialListItem(
-                serial_number=r.serial_text,
-                serial_number_id=None,
-                brand=r.prod_brand,
-                model=r.prod_model,
-                product_name=r.prod_name,
-                category_name=r.cat_name,
-                status="dispatched",
-                status_label="Recorded only",
-                flow_type="outward",
-                transaction_date=r.outward_date,
-                created_at=r.created_at,
-                shop_name=r.shop_name,
-                shop_city=r.shop_city,
-                reference=ref,
-                bill_number=bill_no,
-                delivery_reference=deliv_ref,
-                is_matched=False,
-                unit_type=r.unit_type,
-                is_damaged=unm_damaged,
-                is_dispatched_damaged=unm_damaged,
-                flag_reason=flag_r if unm_damaged else None,
-            )
+        return SerialListItem(
+            serial_number=r.serial_text,
+            serial_number_id=None,
+            brand=r.prod_brand,
+            model=r.prod_model,
+            product_name=r.prod_name,
+            category_name=r.cat_name,
+            status="dispatched",
+            status_label="Recorded only",
+            flow_type="outward",
+            transaction_date=r.outward_date,
+            created_at=r.created_at,
+            shop_name=r.shop_name,
+            shop_city=r.shop_city,
+            reference=ref,
+            bill_number=bill_no,
+            delivery_reference=deliv_ref,
+            is_matched=False,
+            unit_type=r.unit_type,
+            is_damaged=unm_damaged,
+            is_dispatched_damaged=unm_damaged,
+            flag_reason=flag_r if unm_damaged else None,
         )
 
-    # Sliced items for page
-    if run_unm and unm_rows:
-        items.sort(key=lambda x: x.created_at, reverse=True)
-        sliced = items[:limit]
-    else:
-        sliced = items[:limit]
+    items: list[SerialListItem] = []
+    seen_serials = set()
+    for pk in page_keys:
+        if pk.src == 1:
+            r = tracked_by_id.get(pk.row_id)
+            if not r:
+                continue
+            key = r.sn_text.lower()
+            if key in seen_serials:
+                continue
+            seen_serials.add(key)
+            items.append(_to_tracked_item(r))
+        else:
+            r = unm_by_id.get(pk.row_id)
+            if not r:
+                continue
+            key = r.serial_text.lower()
+            if key in seen_serials:
+                continue
+            seen_serials.add(key)
+            items.append(_to_unmatched_item(r))
 
-    # Fast global counts for tabs
+    sliced = items[:limit]
+
+    # Exact global counts for tabs (matching non-cancelled filters)
     inward_cnt_res = await db.execute(
         select(func.count(SerialNumber.id)).where(SerialNumber.status != SerialStatus.dispatched)
     )
@@ -377,16 +447,41 @@ async def list_serials(
         select(func.count(SerialNumber.id)).where(SerialNumber.status == SerialStatus.dispatched)
     )
     unm_cnt_res = await db.execute(
-        select(func.count(OutwardLine.id)).where(OutwardLine.serial_number_id.is_(None))
+        select(func.count(OutwardLine.id))
+        .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
+        .where(
+            OutwardLine.serial_number_id.is_(None),
+            OutwardLine.is_cancelled == False,
+            OutwardBatch.is_cancelled == False,
+        )
     )
     total_outward = (outward_cnt_res.scalar() or 0) + (unm_cnt_res.scalar() or 0)
 
-    damaged_cnt_res = await db.execute(
-        select(func.count(SerialNumber.id)).where(
-            SerialNumber.status.in_([SerialStatus.damaged, SerialStatus.under_repair, SerialStatus.lost])
+    damaged_tracked_cnt = (
+        await db.execute(
+            select(func.count(SerialNumber.id))
+            .outerjoin(outward_subq, outward_subq.c.serial_number_id == SerialNumber.id)
+            .where(
+                or_(
+                    SerialNumber.status.in_([SerialStatus.damaged, SerialStatus.under_repair, SerialStatus.lost]),
+                    outward_subq.c.outward_is_flagged == True,
+                )
+            )
         )
-    )
-    total_damaged = damaged_cnt_res.scalar() or 0
+    ).scalar() or 0
+    damaged_unm_cnt = (
+        await db.execute(
+            select(func.count(OutwardLine.id))
+            .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
+            .where(
+                OutwardLine.serial_number_id.is_(None),
+                OutwardLine.is_cancelled == False,
+                OutwardBatch.is_cancelled == False,
+                OutwardLine.is_flagged_for_review == True,
+            )
+        )
+    ).scalar() or 0
+    total_damaged = damaged_tracked_cnt + damaged_unm_cnt
 
     if active_search_total is not None:
         active_total = active_search_total
