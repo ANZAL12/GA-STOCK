@@ -823,6 +823,27 @@ class TallyVoucherItem {
       hasDualSerial: dual,
     );
   }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'voucher_id': voucherId,
+      'item_name': itemName,
+      'item_code': itemCode,
+      'product_id': productId,
+      'quantity': quantity,
+      'uom': uom,
+      'raw_qty_text': rawQtyText,
+      'godown_name': godownName,
+      'batch_name': batchName,
+      'batch_details': batchDetails,
+      'matched_product_name': matchedProductName,
+      'matched_product_model': matchedProductModel,
+      'matched_product_brand': matchedProductBrand,
+      'is_new_model': isNewModel,
+      'has_dual_serial': hasDualSerial,
+    };
+  }
 }
 
 class TallySalesVoucher {
@@ -984,6 +1005,38 @@ class TallySalesVoucher {
       items: items ?? this.items,
       notes: notes ?? this.notes,
     );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'guid': guid,
+      'alter_id': alterId,
+      'voucher_number': voucherNumber,
+      'voucher_date': voucherDate,
+      'voucher_type': voucherType,
+      'party_name': partyName,
+      'party_ledger_name': partyLedgerName,
+      'buyer_name': buyerName,
+      'address': address,
+      'state_name': stateName,
+      'company_name': companyName,
+      'shop_id': shopId,
+      'vehicle_number': vehicleNumber,
+      'transporter_name': transporterName,
+      'delivery_note': deliveryNote,
+      'destination': destination,
+      'is_cancelled': isCancelled,
+      'is_deleted': isDeleted,
+      'is_processed': isProcessed,
+      'processed_at': processedAt,
+      'item_count': itemCount,
+      'total_quantity': totalQuantity,
+      'has_dual_serial_items': hasDualSerialItems,
+      'godowns': godowns,
+      'items': items.map((e) => e.toJson()).toList(),
+      'notes': notes,
+    };
   }
 }
 

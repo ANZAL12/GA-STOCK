@@ -59,11 +59,11 @@ async def list_shops(
         query = query.where(Shop.is_active == True)
 
     if q and q.strip():
-        search_term = f"%{q.strip().lower()}%"
+        search_term = f"%{q.strip()}%"
         query = query.where(
             or_(
-                func.lower(Shop.name).like(search_term),
-                func.lower(Shop.city).like(search_term),
+                Shop.name.ilike(search_term),
+                Shop.city.ilike(search_term),
             )
         )
 

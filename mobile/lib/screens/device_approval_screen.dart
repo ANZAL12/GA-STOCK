@@ -79,7 +79,7 @@ class _DeviceApprovalScreenState extends State<DeviceApprovalScreen> {
             ),
             onPressed: () async {
               await _api.setBaseUrl(controller.text);
-              if (mounted) Navigator.pop(ctx);
+              if (ctx.mounted) Navigator.pop(ctx);
               _checkApproval();
             },
             child: const Text('Save & Reconnect'),

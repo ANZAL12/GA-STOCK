@@ -38,7 +38,7 @@ export const StockPage: React.FC = () => {
     return localStorage.getItem("feature_show_empty_categories") === "true";
   });
   const [search, setSearch] = useState("");
-  const [filterStatus, setFilterStatus] = useState<"all" | "active" | "deactivated">("all");
+  const [filterStatus, setFilterStatus] = useState<"active" | "deactivated">("active");
   const [loading, setLoading] = useState(() => !apiCache.hasValid("/products") || !apiCache.hasValid("/categories"));
   const [pullingTally, setPullingTally] = useState(false);
   const [tallyNotice, setTallyNotice] = useState<string | null>(null);
@@ -863,17 +863,6 @@ export const StockPage: React.FC = () => {
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl w-fit text-xs font-medium">
               <button
                 type="button"
-                onClick={() => setFilterStatus("all")}
-                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                  filterStatus === "all"
-                    ? "bg-white text-slate-900 font-semibold shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                All Models ({products.length})
-              </button>
-              <button
-                type="button"
                 onClick={() => setFilterStatus("active")}
                 className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
                   filterStatus === "active"
@@ -882,7 +871,7 @@ export const StockPage: React.FC = () => {
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
-                Active ({activeCount})
+                Active Models ({activeCount})
               </button>
               <button
                 type="button"
@@ -926,7 +915,10 @@ export const StockPage: React.FC = () => {
         {/* Category Pills */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 max-w-full">
           <button
-            onClick={() => setSelectedCategory("all")}
+            onClick={() => {
+              setSelectedCategory("all");
+              setSearch("");
+            }}
             className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               selectedCategory === "all"
                 ? "bg-[#3C3489] text-white shadow-sm"
@@ -966,7 +958,10 @@ export const StockPage: React.FC = () => {
               return (
                 <button
                   key={c.id}
-                  onClick={() => setSelectedCategory(c.id)}
+                  onClick={() => {
+                    setSelectedCategory(c.id);
+                    setSearch("");
+                  }}
                   className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer flex items-center gap-1.5 ${
                     selectedCategory === c.id
                       ? "bg-[#3C3489] text-white shadow-sm"

@@ -76,42 +76,42 @@ async def get_overview(
     """
     today = date.today()
 
-    # 1. Total available tracked on shelves
-    res_avail = await db.execute(
-        select(func.count(SerialNumber.id)).where(SerialNumber.status == SerialStatus.available)
+    # 1. Combined SerialNumber status metrics in a single database aggregation
+    res_sn = await db.execute(
+        select(
+            func.count(SerialNumber.id),
+            func.count(case((SerialNumber.status == SerialStatus.available, 1))),
+            func.count(case((SerialNumber.status == SerialStatus.damaged, 1))),
+            func.count(case((SerialNumber.status == SerialStatus.under_repair, 1))),
+        )
     )
-    tracked_on_shelves = res_avail.scalar() or 0
+    sn_row = res_sn.first()
+    received_since_golive = sn_row[0] if sn_row else 0
+    tracked_on_shelves = sn_row[1] if sn_row else 0
+    damaged_count = sn_row[2] if sn_row else 0
+    repair_count = sn_row[3] if sn_row else 0
 
-    # 2. Total received since go-live
-    res_rec = await db.execute(select(func.count(SerialNumber.id)))
-    received_since_golive = res_rec.scalar() or 0
-
-    # 3. Inward today
+    # 2. Inward today
     res_in_today = await db.execute(
         select(func.coalesce(func.sum(InwardBatch.quantity), 0)).where(InwardBatch.transaction_date == today)
     )
     inward_today = res_in_today.scalar() or 0
 
-    # 4. Outward today (total, excluding cancelled)
-    res_out_today = await db.execute(
-        select(func.coalesce(func.sum(OutwardBatch.quantity), 0)).where(
+    # 3. Combined Outward today (total dispatched quantity and recorded unmatched stock)
+    res_out = await db.execute(
+        select(
+            func.coalesce(func.sum(OutwardBatch.quantity), 0),
+            func.coalesce(func.sum(OutwardBatch.unmatched_count), 0),
+        ).where(
             OutwardBatch.transaction_date == today,
             OutwardBatch.is_cancelled == False,
         )
     )
-    outward_today = res_out_today.scalar() or 0
+    out_row = res_out.first()
+    outward_today = out_row[0] if out_row else 0
+    recorded_only_today = out_row[1] if out_row else 0
 
-    # 5. Recorded only today (unmatched old stock today, excluding cancelled)
-    res_unm_today = await db.execute(
-        select(func.coalesce(func.sum(OutwardBatch.unmatched_count), 0)).where(
-            OutwardBatch.transaction_date == today,
-            OutwardBatch.is_cancelled == False,
-        )
-    )
-    recorded_only_today = res_unm_today.scalar() or 0
-
-    # 6. Needs attention items
-    # Out of stock models (where current_stock_qty == 0 AND has_had_inward == True)
+    # 4. Out of stock models (where current_stock_qty == 0 AND has_had_inward == True)
     res_oos = await db.execute(
         select(func.count(Product.id)).where(
             Product.current_stock_qty <= 0,
@@ -121,25 +121,13 @@ async def get_overview(
     )
     oos_count = res_oos.scalar() or 0
 
-    # Flagged outward reviews
+    # 5. Flagged outward reviews
     res_flagged = await db.execute(
         select(func.count(OutwardLine.id)).where(OutwardLine.is_flagged_for_review == True)
     )
     flagged_count = res_flagged.scalar() or 0
 
-    # Damaged units
-    res_damaged = await db.execute(
-        select(func.count(SerialNumber.id)).where(SerialNumber.status == SerialStatus.damaged)
-    )
-    damaged_count = res_damaged.scalar() or 0
-
-    # Under repair units
-    res_repair = await db.execute(
-        select(func.count(SerialNumber.id)).where(SerialNumber.status == SerialStatus.under_repair)
-    )
-    repair_count = res_repair.scalar() or 0
-
-    # Pending devices awaiting admin approval
+    # 6. Pending devices awaiting admin approval
     res_dev = await db.execute(select(func.count(Device.id)).where(Device.is_active == False))
     pending_devices = res_dev.scalar() or 0
 

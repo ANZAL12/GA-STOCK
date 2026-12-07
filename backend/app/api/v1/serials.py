@@ -175,33 +175,33 @@ async def list_serials(
 
     # SQL-level search term filtering for high speed at scale
     if q and q.strip():
-        term = f"%{q.strip().lower()}%"
+        term = f"%{q.strip()}%"
         tracked_query = tracked_query.where(
             or_(
-                func.lower(SerialNumber.serial_number).like(term),
-                func.lower(Product.model).like(term),
-                func.lower(Product.brand).like(term),
-                func.lower(Product.name).like(term),
-                func.lower(Category.name).like(term),
-                func.lower(Shop.name).like(term),
-                func.lower(Shop.city).like(term),
-                func.lower(outward_subq.c.outward_bill_no).like(term),
-                func.lower(outward_subq.c.outward_ref).like(term),
-                func.lower(inward_subq.c.inward_ref).like(term),
+                SerialNumber.serial_number.ilike(term),
+                Product.model.ilike(term),
+                Product.brand.ilike(term),
+                Product.name.ilike(term),
+                Category.name.ilike(term),
+                Shop.name.ilike(term),
+                Shop.city.ilike(term),
+                outward_subq.c.outward_bill_no.ilike(term),
+                outward_subq.c.outward_ref.ilike(term),
+                inward_subq.c.inward_ref.ilike(term),
             )
         )
         if run_unm:
             unm_query = unm_query.where(
                 or_(
-                    func.lower(OutwardLine.serial_text).like(term),
-                    func.lower(Product.model).like(term),
-                    func.lower(Product.brand).like(term),
-                    func.lower(Product.name).like(term),
-                    func.lower(Category.name).like(term),
-                    func.lower(Shop.name).like(term),
-                    func.lower(Shop.city).like(term),
-                    func.lower(OutwardBatch.bill_number).like(term),
-                    func.lower(OutwardBatch.delivery_reference).like(term),
+                    OutwardLine.serial_text.ilike(term),
+                    Product.model.ilike(term),
+                    Product.brand.ilike(term),
+                    Product.name.ilike(term),
+                    Category.name.ilike(term),
+                    Shop.name.ilike(term),
+                    Shop.city.ilike(term),
+                    OutwardBatch.bill_number.ilike(term),
+                    OutwardBatch.delivery_reference.ilike(term),
                 )
             )
 
@@ -420,8 +420,9 @@ async def lookup_serial(
     model, destination shop, and complete vertical chronological history.
     """
     clean_serial = serial_number.strip()
+    candidates = list(dict.fromkeys([clean_serial, clean_serial.upper(), clean_serial.lower()]))
 
-    # 1. Search tracked serial_numbers
+    # 1. Search tracked serial_numbers (fast index lookup with fallback)
     query = (
         select(
             SerialNumber,
@@ -437,17 +438,34 @@ async def lookup_serial(
         .join(Product, SerialNumber.product_id == Product.id)
         .outerjoin(Category, Product.category_id == Category.id)
         .outerjoin(Shop, SerialNumber.last_shop_id == Shop.id)
-        .where(
-            or_(
-                SerialNumber.serial_number == clean_serial,
-                SerialNumber.serial_number == clean_serial.upper(),
-                func.lower(SerialNumber.serial_number) == clean_serial.lower(),
-            )
-        )
+        .where(SerialNumber.serial_number.in_(candidates))
         .limit(1)
     )
     result = await db.execute(query)
     row = result.first()
+
+    if not row:
+        # Fallback for mixed-casing
+        query_fb = (
+            select(
+                SerialNumber,
+                Product.id.label("prod_id"),
+                Product.name.label("prod_name"),
+                Product.brand.label("prod_brand"),
+                Product.model.label("prod_model"),
+                Category.name.label("cat_name"),
+                Shop.id.label("shop_id"),
+                Shop.name.label("shop_name"),
+                Shop.city.label("shop_city"),
+            )
+            .join(Product, SerialNumber.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
+            .outerjoin(Shop, SerialNumber.last_shop_id == Shop.id)
+            .where(func.lower(SerialNumber.serial_number) == clean_serial.lower())
+            .limit(1)
+        )
+        result_fb = await db.execute(query_fb)
+        row = result_fb.first()
 
     history_items: list[SerialHistoryItem] = []
 
@@ -467,7 +485,7 @@ async def lookup_serial(
             .where(
                 or_(
                     SerialHistory.serial_number_id == sn.id,
-                    func.lower(SerialHistory.serial_text) == clean_serial.lower(),
+                    SerialHistory.serial_text.in_(candidates),
                 )
             )
             .order_by(SerialHistory.created_at.desc())
@@ -549,11 +567,33 @@ async def lookup_serial(
         .join(Product, OutwardLine.product_id == Product.id)
         .outerjoin(Category, Product.category_id == Category.id)
         .join(Shop, OutwardLine.shop_id == Shop.id)
-        .where(func.lower(OutwardLine.serial_text) == clean_serial.lower())
+        .where(OutwardLine.serial_text.in_(candidates))
         .order_by(OutwardLine.is_cancelled.asc(), OutwardLine.created_at.desc())
     )
     unm_res = await db.execute(unm_query)
     unm_row = unm_res.first()
+
+    if not unm_row:
+        unm_query_fb = (
+            select(
+                OutwardLine,
+                Product.id.label("prod_id"),
+                Product.name.label("prod_name"),
+                Product.brand.label("prod_brand"),
+                Product.model.label("prod_model"),
+                Category.name.label("cat_name"),
+                Shop.id.label("shop_id"),
+                Shop.name.label("shop_name"),
+                Shop.city.label("shop_city"),
+            )
+            .join(Product, OutwardLine.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
+            .join(Shop, OutwardLine.shop_id == Shop.id)
+            .where(func.lower(OutwardLine.serial_text) == clean_serial.lower())
+            .order_by(OutwardLine.is_cancelled.asc(), OutwardLine.created_at.desc())
+        )
+        unm_res_fb = await db.execute(unm_query_fb)
+        unm_row = unm_res_fb.first()
 
     if unm_row:
         line, p_id, p_name, p_brand, p_model, cat_name, s_id, s_name, s_city = unm_row
@@ -567,7 +607,12 @@ async def lookup_serial(
             )
             .outerjoin(Shop, SerialHistory.shop_id == Shop.id)
             .join(User, SerialHistory.user_id == User.id)
-            .where(func.lower(SerialHistory.serial_text) == clean_serial.lower())
+            .where(
+                or_(
+                    SerialHistory.serial_text.in_(candidates),
+                    func.lower(SerialHistory.serial_text) == clean_serial.lower(),
+                )
+            )
             .order_by(SerialHistory.created_at.desc())
         )
         hist_res = await db.execute(hist_query)

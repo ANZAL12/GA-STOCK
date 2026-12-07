@@ -576,12 +576,21 @@ class ApiService {
     } else if (type == 'tally_bill_created' && data is Map<String, dynamic>) {
       try {
         final voucher = TallySalesVoucher.fromJson(data);
-        latestTallyBillNotifier.value = voucher;
-        if (_cachedTallyVouchers != null && !voucher.isProcessed && !voucher.isCancelled && !voucher.isDeleted) {
-          _cachedTallyVouchers!.removeWhere((v) =>
-              v.id == voucher.id ||
-              v.voucherNumber.trim().toLowerCase() == voucher.voucherNumber.trim().toLowerCase());
-          _cachedTallyVouchers!.insert(0, voucher);
+        final now = DateTime.now();
+        final todayStr = '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+        final vDateRaw = voucher.voucherDate.trim();
+        final isToday = vDateRaw.isEmpty || (vDateRaw.length >= 10 && vDateRaw.substring(0, 10) == todayStr);
+        if (isToday) {
+          latestTallyBillNotifier.value = voucher;
+          if (!voucher.isProcessed && !voucher.isCancelled && !voucher.isDeleted) {
+            OfflineManager().upsertTallyVoucher(voucher);
+          }
+          if (_cachedTallyVouchers != null && !voucher.isProcessed && !voucher.isCancelled && !voucher.isDeleted) {
+            _cachedTallyVouchers!.removeWhere((v) =>
+                v.id == voucher.id ||
+                v.voucherNumber.trim().toLowerCase() == voucher.voucherNumber.trim().toLowerCase());
+            _cachedTallyVouchers!.insert(0, voucher);
+          }
         }
       } catch (e) {
         debugPrint('[WS] Failed to parse tally_bill_created: $e');
@@ -596,15 +605,18 @@ class ApiService {
       _cachedTallyVouchers?.removeWhere((v) =>
           (processedId != null && v.id == processedId) ||
           (voucherNum != null && v.voucherNumber.trim().toLowerCase() == voucherNum.trim().toLowerCase()));
+      OfflineManager().removeTallyVoucherLocally(voucherId: processedId, billNumber: voucherNum);
       tallyBillProcessedNotifier.value = processedId ?? voucherNum;
     } else if ((type == 'tally_bill_cancelled' || type == 'bill_cancelled') && data is Map<String, dynamic>) {
       final bNum = (data['bill_number'] ?? data['voucher_number'])?.toString().trim().toLowerCase();
+      final bId = data['id']?.toString();
       if (latestTallyBillNotifier.value?.voucherNumber.trim().toLowerCase() == bNum) {
         latestTallyBillNotifier.value = null;
       }
       if (bNum != null) {
         _cachedTallyVouchers?.removeWhere((v) => v.voucherNumber.trim().toLowerCase() == bNum);
       }
+      OfflineManager().removeTallyVoucherLocally(voucherId: bId, billNumber: bNum);
       tallyBillProcessedNotifier.value = bNum;
     } else if ((type == 'user_disabled' || type == 'USER_DISABLED') && data is Map<String, dynamic>) {
       final targetUserId = data['user_id']?.toString();
@@ -1236,7 +1248,7 @@ class ApiService {
         'serial_numbers': serialNumbers,
         'unit_types': unitTypes,
         'remarks': remarks,
-        if (clientRequestId != null) 'client_request_id': clientRequestId,
+        'client_request_id': ?clientRequestId,
       }),
     );
 
@@ -1268,7 +1280,7 @@ class ApiService {
         'items': items,
         'invoice_reference': invoiceReference,
         'remarks': remarks,
-        if (clientRequestId != null) 'client_request_id': clientRequestId,
+        'client_request_id': ?clientRequestId,
       }),
     );
 
@@ -1447,7 +1459,7 @@ class ApiService {
         'bill_number': billNumber?.trim().isEmpty == true ? null : billNumber?.trim(),
         'delivery_reference': deliveryReference?.trim().isEmpty == true ? null : deliveryReference?.trim(),
         'remarks': remarks,
-        if (clientRequestId != null) 'client_request_id': clientRequestId,
+        'client_request_id': ?clientRequestId,
         if (tallyVoucherId != null && tallyVoucherId.isNotEmpty) 'tally_voucher_id': tallyVoucherId,
       }),
     );
@@ -1490,7 +1502,7 @@ class ApiService {
         'bill_number': billNumber?.trim().isEmpty == true ? null : billNumber?.trim(),
         'delivery_reference': deliveryReference?.trim().isEmpty == true ? null : deliveryReference?.trim(),
         'remarks': remarks?.trim().isEmpty == true ? null : remarks?.trim(),
-        if (clientRequestId != null) 'client_request_id': clientRequestId,
+        'client_request_id': ?clientRequestId,
         if (tallyVoucherId != null && tallyVoucherId.isNotEmpty) 'tally_voucher_id': tallyVoucherId,
       }),
     );
@@ -1653,7 +1665,7 @@ class ApiService {
     final payload = <String, dynamic>{
       'bill_number': billNumber.trim(),
       'dry_run': dryRun,
-      if (isCancelled != null) 'is_cancelled': isCancelled,
+      'is_cancelled': ?isCancelled,
     };
     if (printerName != null && printerName.isNotEmpty) {
       payload['printer_name'] = printerName;
@@ -1790,6 +1802,64 @@ class ApiService {
 
   // --- TALLYPRIME INTEGRATION ---
 
+  bool _isConnectivityError(Object e) {
+    final s = e.toString().toLowerCase();
+    return s.contains('timeout') ||
+        s.contains('timed out') ||
+        s.contains('socketexception') ||
+        s.contains('clientexception') ||
+        s.contains('handshake') ||
+        s.contains('connection refused') ||
+        s.contains('connection reset') ||
+        s.contains('network is unreachable') ||
+        s.contains('failed host lookup') ||
+        s.contains('cannot reach server');
+  }
+
+  List<TallySalesVoucher> _filterCachedTallyVouchers({
+    String? query,
+    DateTime? fromDate,
+    DateTime? toDate,
+    bool? isProcessed,
+    bool? isCancelled,
+    int limit = 50,
+    int offset = 0,
+  }) {
+    final source = (_cachedTallyVouchers != null && _cachedTallyVouchers!.isNotEmpty)
+        ? _cachedTallyVouchers!
+        : OfflineManager().tallyVouchers;
+
+    final q = query?.trim().toLowerCase() ?? '';
+    String fmtDate(DateTime d) =>
+        '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final fromStr = fromDate != null ? fmtDate(fromDate) : null;
+    final toStr = toDate != null ? fmtDate(toDate) : null;
+
+    final filtered = source.where((v) {
+      if (v.isDeleted) return false;
+      if (isProcessed != null && v.isProcessed != isProcessed) return false;
+      if (isCancelled != null && v.isCancelled != isCancelled) return false;
+      if (q.isNotEmpty &&
+          !v.voucherNumber.toLowerCase().contains(q) &&
+          !v.partyName.toLowerCase().contains(q) &&
+          !(v.partyLedgerName ?? '').toLowerCase().contains(q) &&
+          !(v.buyerName ?? '').toLowerCase().contains(q)) {
+        return false;
+      }
+      final rawDate = v.voucherDate.trim();
+      if (rawDate.length >= 10) {
+        final dPart = rawDate.substring(0, 10);
+        if (fromStr != null && dPart.compareTo(fromStr) < 0) return false;
+        if (toStr != null && dPart.compareTo(toStr) > 0) return false;
+      }
+      return true;
+    }).toList();
+
+    if (offset >= filtered.length) return [];
+    final end = (offset + limit) > filtered.length ? filtered.length : (offset + limit);
+    return filtered.sublist(offset, end);
+  }
+
   Future<TallyStatus> getTallyStatus({bool forceRefresh = false}) async {
     if (!forceRefresh && _cachedTallyStatus != null && _tallyStatusCacheTime != null) {
       final age = DateTime.now().difference(_tallyStatusCacheTime!);
@@ -1797,20 +1867,60 @@ class ApiService {
         return _cachedTallyStatus!;
       }
     }
-    final uri = Uri.parse('$_baseUrl/tally/status');
-    final res = await _authenticatedGet(uri);
-    if (res.statusCode == 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final status = TallyStatus.fromJson(data);
-      _cachedTallyStatus = status;
-      _tallyStatusCacheTime = DateTime.now();
-      return status;
-    } else {
-      String msg = 'Failed to fetch Tally status';
-      try {
-        msg = jsonDecode(res.body)['detail'] ?? msg;
-      } catch (_) {}
-      throw Exception(msg);
+    if (!OfflineManager().isOnline) {
+      return _cachedTallyStatus ??
+          TallyStatus(
+            isConnected: false,
+            host: 'localhost',
+            port: 9000,
+            activeCompany: null,
+            isEnabled: true,
+            autoSync: true,
+            syncIntervalMinutes: 60,
+            lastAlterId: 0,
+            availableCompanies: const [],
+            totalVouchers: OfflineManager().tallyVouchers.length,
+            pendingVouchers: OfflineManager().tallyVouchers.length,
+            isSyncing: false,
+          );
+    }
+    try {
+      final uri = Uri.parse('$_baseUrl/tally/status');
+      final res = await _authenticatedGet(uri);
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final status = TallyStatus.fromJson(data);
+        _cachedTallyStatus = status;
+        _tallyStatusCacheTime = DateTime.now();
+        return status;
+      } else {
+        String msg = 'Failed to fetch Tally status';
+        try {
+          msg = jsonDecode(res.body)['detail'] ?? msg;
+        } catch (_) {}
+        throw Exception(msg);
+      }
+    } catch (e) {
+      if (_isConnectivityError(e) && _cachedTallyStatus != null) {
+        return _cachedTallyStatus!;
+      }
+      if (_isConnectivityError(e)) {
+        return TallyStatus(
+          isConnected: false,
+          host: 'localhost',
+          port: 9000,
+          activeCompany: null,
+          isEnabled: true,
+          autoSync: true,
+          syncIntervalMinutes: 60,
+          lastAlterId: 0,
+          availableCompanies: const [],
+          totalVouchers: OfflineManager().tallyVouchers.length,
+          pendingVouchers: OfflineManager().tallyVouchers.length,
+          isSyncing: false,
+        );
+      }
+      rethrow;
     }
   }
 
@@ -1825,11 +1935,27 @@ class ApiService {
     bool forceRefresh = false,
   }) async {
     final bool isDefaultFetch = (query == null || query.trim().isEmpty) && offset == 0 && isProcessed == false;
+    final now = DateTime.now();
     if (isDefaultFetch && !forceRefresh && _cachedTallyVouchers != null && _tallyVouchersCacheTime != null) {
-      final age = DateTime.now().difference(_tallyVouchersCacheTime!);
-      if (age < const Duration(seconds: 15)) {
+      final sameDay = _tallyVouchersCacheTime!.year == now.year &&
+          _tallyVouchersCacheTime!.month == now.month &&
+          _tallyVouchersCacheTime!.day == now.day;
+      final age = now.difference(_tallyVouchersCacheTime!);
+      if (sameDay && age < const Duration(seconds: 15)) {
         return _cachedTallyVouchers!;
       }
+    }
+
+    if (!OfflineManager().isOnline) {
+      return _filterCachedTallyVouchers(
+        query: query,
+        fromDate: fromDate,
+        toDate: toDate,
+        isProcessed: isProcessed,
+        isCancelled: isCancelled,
+        limit: limit,
+        offset: offset,
+      );
     }
 
     final queryParams = <String, String>{
@@ -1858,43 +1984,76 @@ class ApiService {
       queryParams['is_cancelled'] = isCancelled.toString();
     }
 
-    final uri = Uri.parse('$_baseUrl/tally/sales-vouchers').replace(queryParameters: queryParams);
-    final res = await _authenticatedGet(uri);
-    if (res.statusCode == 200) {
-      final list = jsonDecode(res.body) as List<dynamic>;
-      final vouchers = list.map((e) => TallySalesVoucher.fromJson(e as Map<String, dynamic>)).toList();
-      if ((query == null || query.trim().isEmpty) && offset == 0 && isProcessed == false) {
-        _cachedTallyVouchers = vouchers;
-        _tallyVouchersCacheTime = DateTime.now();
+    try {
+      final uri = Uri.parse('$_baseUrl/tally/sales-vouchers').replace(queryParameters: queryParams);
+      final res = await _authenticatedGet(uri);
+      if (res.statusCode == 200) {
+        final list = jsonDecode(res.body) as List<dynamic>;
+        final rawVouchers = list.map((e) => TallySalesVoucher.fromJson(e as Map<String, dynamic>)).toList();
+        final vouchers = rawVouchers.where((v) => !OfflineManager().isLocallyProcessedVoucher(v)).toList();
+        if ((query == null || query.trim().isEmpty) && offset == 0 && isProcessed == false) {
+          _cachedTallyVouchers = vouchers;
+          _tallyVouchersCacheTime = DateTime.now();
+          unawaited(OfflineManager().saveTallyVouchers(rawVouchers));
+        }
+        return vouchers;
+      } else {
+        String msg = 'Failed to fetch Tally sales vouchers';
+        try {
+          msg = jsonDecode(res.body)['detail'] ?? msg;
+        } catch (_) {}
+        throw Exception(msg);
       }
-      return vouchers;
-    } else {
-      String msg = 'Failed to fetch Tally sales vouchers';
-      try {
-        msg = jsonDecode(res.body)['detail'] ?? msg;
-      } catch (_) {}
-      throw Exception(msg);
+    } catch (e) {
+      if (_isConnectivityError(e)) {
+        OfflineManager().markOffline();
+        return _filterCachedTallyVouchers(
+          query: query,
+          fromDate: fromDate,
+          toDate: toDate,
+          isProcessed: isProcessed,
+          isCancelled: isCancelled,
+          limit: limit,
+          offset: offset,
+        );
+      }
+      rethrow;
     }
   }
 
   Future<TallySalesVoucher> getTallyVoucherDetail(String voucherId) async {
-    final uri = Uri.parse('$_baseUrl/tally/sales-vouchers/$voucherId');
-    final res = await _authenticatedGet(uri);
-    if (res.statusCode == 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
-      return TallySalesVoucher.fromJson(data);
-    } else {
-      String msg = 'Failed to fetch Tally voucher details';
-      try {
-        msg = jsonDecode(res.body)['detail'] ?? msg;
-      } catch (_) {}
-      throw Exception(msg);
+    final cachedLocal = OfflineManager().getTallyVoucherById(voucherId);
+    if (!OfflineManager().isOnline && cachedLocal != null) {
+      return cachedLocal;
+    }
+    try {
+      final uri = Uri.parse('$_baseUrl/tally/sales-vouchers/$voucherId');
+      final res = await _authenticatedGet(uri);
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final fresh = TallySalesVoucher.fromJson(data);
+        unawaited(OfflineManager().upsertTallyVoucher(fresh));
+        return fresh;
+      } else {
+        String msg = 'Failed to fetch Tally voucher details';
+        try {
+          msg = jsonDecode(res.body)['detail'] ?? msg;
+        } catch (_) {}
+        throw Exception(msg);
+      }
+    } catch (e) {
+      if (_isConnectivityError(e) && cachedLocal != null) {
+        OfflineManager().markOffline();
+        return cachedLocal;
+      }
+      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> triggerTallySync({
     bool forceFull = false,
     DateTime? fromDate,
+    DateTime? toDate,
   }) async {
     final queryParams = <String, String>{
       'force_full': forceFull.toString(),
@@ -1904,6 +2063,12 @@ class ApiService {
       final m = fromDate.month.toString().padLeft(2, '0');
       final d = fromDate.day.toString().padLeft(2, '0');
       queryParams['from_date'] = '$y-$m-$d';
+    }
+    if (toDate != null) {
+      final y = toDate.year.toString().padLeft(4, '0');
+      final m = toDate.month.toString().padLeft(2, '0');
+      final d = toDate.day.toString().padLeft(2, '0');
+      queryParams['to_date'] = '$y-$m-$d';
     }
     final uri = Uri.parse('$_baseUrl/tally/sync').replace(queryParameters: queryParams);
     final res = await _authenticatedPost(uri);
@@ -1934,6 +2099,11 @@ class ApiService {
         .replace(queryParameters: queryParams);
     final res = await _authenticatedPost(uri);
     if (res.statusCode == 200) {
+      if (processed) {
+        _cachedTallyVouchers?.removeWhere((v) => v.id == voucherId);
+        unawaited(OfflineManager().removeTallyVoucherLocally(voucherId: voucherId));
+        unawaited(OfflineManager().clearProcessedTallyLock(voucherId: voucherId));
+      }
       return true;
     } else {
       String msg = 'Failed to update voucher status';
@@ -1948,6 +2118,8 @@ class ApiService {
     final uri = Uri.parse('$_baseUrl/tally/sales-vouchers/$voucherId');
     final res = await _client.delete(uri, headers: _headers());
     if (res.statusCode == 200 || res.statusCode == 204) {
+      _cachedTallyVouchers?.removeWhere((v) => v.id == voucherId);
+      unawaited(OfflineManager().removeTallyVoucherLocally(voucherId: voucherId));
       return true;
     } else {
       String msg = 'Failed to delete voucher';
@@ -1968,11 +2140,11 @@ class ApiService {
   }) async {
     final body = jsonEncode({
       'brand': brand,
-      if (hasDualSerial != null) 'has_dual_serial': hasDualSerial,
-      if (productId != null) 'product_id': productId,
-      if (voucherItemId != null) 'voucher_item_id': voucherItemId,
-      if (itemName != null) 'item_name': itemName,
-      if (categoryId != null) 'category_id': categoryId,
+      'has_dual_serial': ?hasDualSerial,
+      'product_id': ?productId,
+      'voucher_item_id': ?voucherItemId,
+      'item_name': ?itemName,
+      'category_id': ?categoryId,
     });
 
     final uri = Uri.parse('$_baseUrl/tally/assign-brand');

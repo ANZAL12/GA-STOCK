@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
@@ -1441,7 +1442,7 @@ class _InwardScreenState extends State<InwardScreen> {
                             width: double.infinity,
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             decoration: BoxDecoration(
-                              color: _getInwardTypeBgColor(_inwardType).withOpacity(0.6),
+                              color: _getInwardTypeBgColor(_inwardType).withValues(alpha: 0.6),
                               borderRadius: BorderRadius.circular(6),
                             ),
                             child: Text(
@@ -1921,7 +1922,7 @@ class _InwardScreenState extends State<InwardScreen> {
         }
         final canPop = await _handleWillPop();
         if (canPop) {
-          if (!mounted) return;
+          if (!context.mounted) return;
           Navigator.of(context).pop();
         }
       },
@@ -1941,7 +1942,7 @@ class _InwardScreenState extends State<InwardScreen> {
               onPressed: () async {
                 final canPop = await _handleWillPop();
                 if (canPop) {
-                  if (!mounted) return;
+                  if (!context.mounted) return;
                   Navigator.of(context).pop();
                 }
               },
@@ -2166,7 +2167,7 @@ class _InwardScreenState extends State<InwardScreen> {
                           decoration: BoxDecoration(
                             color: bgColor,
                             borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: accentColor.withOpacity(0.3)),
+                            border: Border.all(color: accentColor.withValues(alpha: 0.3)),
                           ),
                           child: Text(
                             badgeText,
@@ -2758,7 +2759,7 @@ class _InwardScreenState extends State<InwardScreen> {
                   ? GridView.builder(
                       key: const PageStorageKey('inward_scanned_grid'),
                       controller: _scrollController,
-                      cacheExtent: 250.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(250.0),
                       physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                       padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 4),
                       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -2775,7 +2776,7 @@ class _InwardScreenState extends State<InwardScreen> {
                   : ListView.builder(
                       key: const PageStorageKey('inward_scanned_list'),
                       controller: _scrollController,
-                      cacheExtent: 250.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(250.0),
                       physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                       padding: EdgeInsets.symmetric(horizontal: context.isTablet ? 28 : 16),
                       itemCount: _scannedItems.length,
@@ -2998,7 +2999,7 @@ class _InwardScreenState extends State<InwardScreen> {
               decoration: BoxDecoration(
                 color: _getInwardTypeBgColor(_inwardType),
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: _getInwardTypeColor(_inwardType).withOpacity(0.3)),
+                border: Border.all(color: _getInwardTypeColor(_inwardType).withValues(alpha: 0.3)),
               ),
               child: Text(
                 hasDual
@@ -3060,7 +3061,7 @@ class _InwardScreenState extends State<InwardScreen> {
                   decoration: BoxDecoration(
                     color: _getInwardTypeBgColor(_inwardType),
                     borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: _getInwardTypeColor(_inwardType).withOpacity(0.3)),
+                    border: Border.all(color: _getInwardTypeColor(_inwardType).withValues(alpha: 0.3)),
                   ),
                   child: Text(
                     hasDual

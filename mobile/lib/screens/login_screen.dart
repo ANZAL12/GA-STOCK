@@ -96,7 +96,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
             onPressed: () async {
               await _api.setBaseUrl(controller.text);
-              if (mounted) Navigator.pop(ctx);
+              if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('Save'),
           ),

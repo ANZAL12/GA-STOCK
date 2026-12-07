@@ -14,15 +14,15 @@ async def test_inward_stock_flow():
         assert staff_res.status_code == 200
         staff_headers = {"Authorization": f"Bearer {staff_res.json()['access_token']}"}
 
-        # 2. Get two sample products
+        # 2. Get sample products (pick a single-serial unit for 1:1 serial tracking test)
         prod_res = await client.get("/api/v1/products?limit=10", headers=staff_headers)
         assert prod_res.status_code == 200
         products = prod_res.json()
         assert len(products) >= 2
-        tv_product = products[0]
+        tv_product = next((p for p in products if not p.get("has_dual_serial")), products[0])
         tv_prod_id = tv_product["id"]
         initial_stock = tv_product["current_stock_qty"]
-        other_product = products[1]
+        other_product = next((p for p in products if p["id"] != tv_prod_id), products[1])
 
         # 3. Real-time validation for an unused serial
         serial_1 = f"SMTV-{run_id}-001"

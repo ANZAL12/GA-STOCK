@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../services/api_service.dart';
+import '../services/offline_manager.dart';
 import '../services/sound_service.dart';
 import '../services/websocket_service.dart';
 import '../widgets/brand_selection_dialog.dart';
@@ -29,8 +30,16 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
   DateTime get _effectiveFromDate {
     final now = DateTime.now();
-    // Strictly current day and previous day only (today & yesterday)
-    return DateTime(now.year, now.month, now.day).subtract(const Duration(days: 1));
+    // Strictly current day only (today)
+    return DateTime(now.year, now.month, now.day);
+  }
+
+  bool _isTodayVoucher(TallySalesVoucher v) {
+    final raw = v.voucherDate.trim();
+    if (raw.isEmpty) return true;
+    final today = _effectiveFromDate;
+    final todayStr = '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+    return raw.length >= 10 && raw.substring(0, 10) == todayStr;
   }
 
   TallyStatus? _tallyStatus;
@@ -44,10 +53,13 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     super.initState();
     _api.tallyBillProcessedNotifier.addListener(_onBillProcessed);
     _initLiveUpdates();
-    // 0ms instant display from cache
-    if (_api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty) {
-      final cachedFiltered = _api.cachedTallyVouchers!
-          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted)
+    // 0ms instant display from RAM or persistent disk cache
+    final initialSource = (_api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty)
+        ? _api.cachedTallyVouchers!
+        : OfflineManager().tallyVouchers;
+    if (initialSource.isNotEmpty) {
+      final cachedFiltered = initialSource
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
           .toList();
       if (cachedFiltered.isNotEmpty) {
         _vouchers = cachedFiltered;
@@ -71,8 +83,8 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         try {
           final vch = TallySalesVoucher.fromJson(data);
 
-          // Strictly ignore dispatched, cancelled, or deleted bills
-          if (vch.isProcessed || vch.isCancelled || vch.isDeleted) {
+          // Strictly ignore dispatched, cancelled, deleted, or non-current-day bills
+          if (vch.isProcessed || vch.isCancelled || vch.isDeleted || !_isTodayVoucher(vch)) {
             setState(() {
               _vouchers.removeWhere((v) =>
                   v.id == vch.id ||
@@ -125,7 +137,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
     _newBillSub = () {
       final newBill = _api.latestTallyBillNotifier.value;
-      if (newBill != null && mounted) {
+      if (newBill != null && mounted && _isTodayVoucher(newBill)) {
         final query = _searchController.text.trim().toLowerCase();
         final matches = query.isEmpty ||
             newBill.voucherNumber.toLowerCase().contains(query) ||
@@ -170,10 +182,13 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   }
 
   Future<void> _loadData({bool showIndicator = true}) async {
-    // 1. Instant 0ms render from in-memory cache if available
-    if (_vouchers.isEmpty && _api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty) {
-      final cachedFiltered = _api.cachedTallyVouchers!
-          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted)
+    // 1. Instant 0ms render from RAM or persistent disk cache if available
+    final localSource = (_api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty)
+        ? _api.cachedTallyVouchers!
+        : OfflineManager().tallyVouchers;
+    if (_vouchers.isEmpty && localSource.isNotEmpty) {
+      final cachedFiltered = localSource
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
           .toList();
       if (cachedFiltered.isNotEmpty) {
         setState(() {
@@ -190,9 +205,11 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
     try {
       // 2. Fetch vouchers first and render IMMEDIATELY (< 100ms)
+      final today = _effectiveFromDate;
       final vouchersFuture = _api.getTallyVouchers(
         query: _searchController.text.trim().isEmpty ? null : _searchController.text.trim(),
-        fromDate: _effectiveFromDate,
+        fromDate: today,
+        toDate: today,
         isProcessed: false,
         isCancelled: false,
         limit: 150,
@@ -209,7 +226,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
       if (!mounted) return;
 
       final strictlyFiltered = rawVouchers.where((v) {
-        if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
+        if (v.isProcessed || v.isCancelled || v.isDeleted || !_isTodayVoucher(v)) return false;
         return true;
       }).toList();
 
@@ -233,7 +250,8 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     HapticFeedback.lightImpact();
 
     try {
-      final res = await _api.triggerTallySync(forceFull: forceFull, fromDate: _effectiveFromDate);
+      final today = _effectiveFromDate;
+      final res = await _api.triggerTallySync(forceFull: forceFull, fromDate: today, toDate: today);
       if (!mounted) return;
       final msg = res['message'] ?? 'Tally synchronization completed!';
       TopToast.show(context, message: msg, backgroundColor: const Color(0xFF059669));
@@ -274,7 +292,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
           context: context,
           voucher: fullV,
           api: _api,
-          products: _api.cachedProducts,
+          products: _api.cachedProducts ?? OfflineManager().products,
         );
         if (!confirmed) return;
       }
@@ -431,7 +449,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
                 ),
                 SizedBox(width: 5),
                 Text(
-                  "Pending Bills",
+                  "Today's Pending Bills",
                   style: TextStyle(
                     fontSize: 12,
                     color: Color(0xFF3C3489),

@@ -12,7 +12,7 @@ from datetime import date, datetime
 from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
-from sqlalchemy import delete, desc, func, or_, select
+from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -369,14 +369,20 @@ async def list_sales_vouchers(
         query = query.where(
             or_(
                 TallySalesVoucher.voucher_date >= from_date,
-                func.date(TallySalesVoucher.created_at) >= from_date,
+                and_(
+                    TallySalesVoucher.voucher_date.is_(None),
+                    func.date(TallySalesVoucher.created_at) >= from_date,
+                ),
             )
         )
     if to_date and isinstance(to_date, date):
         query = query.where(
             or_(
                 TallySalesVoucher.voucher_date <= to_date,
-                func.date(TallySalesVoucher.created_at) <= to_date,
+                and_(
+                    TallySalesVoucher.voucher_date.is_(None),
+                    func.date(TallySalesVoucher.created_at) <= to_date,
+                ),
             )
         )
     if is_processed is not None:
@@ -570,12 +576,33 @@ async def get_sales_voucher_detail(
         db.add(shop)
         await db.flush()
 
-    # 2. Look up all products and categories for matching and dual series identification
-    prod_res = await db.execute(select(Product).where(Product.is_active == True))
-    all_prods = list(prod_res.scalars().all())
-    prod_by_id = {p.id: p for p in all_prods}
-    prod_by_name = {p.name.strip().lower(): p for p in all_prods}
-    prod_by_model = {p.model.strip().lower(): p for p in all_prods}
+    # 2. Targeted lookup of products and categories for matching and dual series identification
+    item_pids = {itm.product_id for itm in v.items if itm.product_id}
+    item_names = {itm.item_name.strip().lower() for itm in v.items if itm.item_name}
+    item_codes = {(itm.item_code or "").strip().lower() for itm in v.items if itm.item_code}
+
+    prod_clauses = []
+    if item_pids:
+        prod_clauses.append(Product.id.in_(item_pids))
+    if item_names:
+        prod_clauses.append(func.lower(Product.name).in_(item_names))
+        prod_clauses.append(func.lower(Product.model).in_(item_names))
+    if item_codes:
+        prod_clauses.append(func.lower(Product.model).in_(item_codes))
+
+    relevant_prods: List[Product] = []
+    if prod_clauses:
+        prod_res = await db.execute(
+            select(Product).where(Product.is_active == True, or_(*prod_clauses))
+        )
+        relevant_prods = list(prod_res.scalars().all())
+
+    prod_by_id = {p.id: p for p in relevant_prods}
+    prod_by_name = {p.name.strip().lower(): p for p in relevant_prods}
+    prod_by_model = {p.model.strip().lower(): p for p in relevant_prods}
+
+    # Lazy-loaded full product list only if any item remains unmatched
+    all_prods: Optional[List[Product]] = None
 
     cats_res = await db.execute(select(Category))
     cat_by_id = {c.id: c for c in cats_res.scalars().all()}
@@ -593,6 +620,9 @@ async def get_sales_voucher_detail(
             itm_code_clean = (itm.item_code or "").strip().lower()
             p_obj = prod_by_name.get(itm_name_clean) or prod_by_model.get(itm_name_clean) or (prod_by_model.get(itm_code_clean) if itm_code_clean else None)
             if not p_obj:
+                if all_prods is None:
+                    all_prods_res = await db.execute(select(Product).where(Product.is_active == True))
+                    all_prods = list(all_prods_res.scalars().all())
                 for p in all_prods:
                     if len(p.model.strip()) >= 4 and p.model.strip().lower() in itm_name_clean:
                         p_obj = p

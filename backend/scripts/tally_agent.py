@@ -116,7 +116,7 @@ def build_tally_export_xml(
             <FETCH>INVENTORYENTRIES.STOCKITEMNAME,INVENTORYENTRIES.STOCKGROUP,INVENTORYENTRIES.PARENT,INVENTORYENTRIES.ACTUALQTY,INVENTORYENTRIES.BILLEDQTY,INVENTORYENTRIES.UNIT,INVENTORYENTRIES.BATCHALLOCATIONS.*</FETCH>
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="IsSalesVch">
-            $$IsSales:$VoucherTypeName
+            $$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)
           </SYSTEM>
         </TDLMESSAGE>
       </TDL>
@@ -125,16 +125,27 @@ def build_tally_export_xml(
 </ENVELOPE>"""
 
 
+_AGENT_DEC_ENTITY_RE = re.compile(r'&#[0-9]+;')
+_AGENT_HEX_ENTITY_RE = re.compile(r'&#x[0-9a-fA-F]+;')
+_AGENT_CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_AGENT_UNESCAPED_AMP_RE = re.compile(r'&(?!amp;|lt;|gt;|apos;|quot;)')
+
+
 def sanitize_tally_xml(xml_content: str) -> str:
     """
     Sanitizes Tally XML responses by stripping illegal character entities and control characters.
+    Optimized with fast substring checks to avoid expensive regex scans on clean strings.
     """
     if not xml_content:
         return ""
-    s = re.sub(r'&#[0-9]+;', '', xml_content)
-    s = re.sub(r'&#x[0-9a-fA-F]+;', '', s)
-    s = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', s)
-    s = re.sub(r'&(?!amp;|lt;|gt;|apos;|quot;)', '&amp;', s)
+    s = xml_content
+    if "&#" in s:
+        s = _AGENT_DEC_ENTITY_RE.sub('', s)
+        s = _AGENT_HEX_ENTITY_RE.sub('', s)
+    if _AGENT_CONTROL_CHAR_RE.search(s):
+        s = _AGENT_CONTROL_CHAR_RE.sub('', s)
+    if "&" in s:
+        s = _AGENT_UNESCAPED_AMP_RE.sub('&amp;', s)
     return s
 
 
@@ -160,7 +171,11 @@ def parse_vouchers_from_xml(
 
     for vch in root.iter("VOUCHER"):
         vch_type = clean_text(vch.find("VOUCHERTYPENAME")) or vch.attrib.get("VCHTYPE", "")
-        if vch_type and "sales" not in vch_type.lower():
+        vch_type_l = vch_type.lower().strip()
+        if vch_type_l and (
+            "sales" not in vch_type_l
+            or any(ex in vch_type_l for ex in ("order", "quotation", "proforma", "credit", "debit", "rejection"))
+        ):
             continue
 
         guid = clean_text(vch.find("GUID"))
@@ -371,7 +386,7 @@ def main():
     parser.add_argument("--tally-port", type=int, default=int(os.getenv("TALLY_PORT", "9000")), help="Tally port (default 9000)")
     parser.add_argument("--company", default=os.getenv("TALLY_COMPANY", ""), help="Active Tally company name")
     parser.add_argument("--interval", type=int, default=180, help="Loop interval in seconds (default 180)")
-    parser.add_argument("--days", type=int, default=1, help="Days back to sync on loop run (default 1 to minimize Tally load)")
+    parser.add_argument("--days", type=int, default=0, help="Days back to sync on loop run (default 0 = current day only)")
     parser.add_argument("--test", action="store_true", help="Test connectivity to Tally and backend")
     parser.add_argument("--once", action="store_true", help="Perform single synchronization and exit")
     parser.add_argument("--loop", action="store_true", help="Run continuous background loop")

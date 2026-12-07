@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
@@ -580,12 +581,29 @@ class _OutwardScreenState extends State<OutwardScreen> {
     } catch (e) {
       if (mounted) {
         setState(() {
+          if (_shops.isEmpty && OfflineManager().shops.isNotEmpty) {
+            _shops = List.from(OfflineManager().shops);
+          }
+          if (_products.isEmpty && OfflineManager().products.isNotEmpty) {
+            _products = List.from(OfflineManager().products);
+          }
+          if (_tallyVoucher != null && _selectedProduct == null && _tallyVoucher!.items.isNotEmpty) {
+            final firstItem = _tallyVoucher!.items.first;
+            _selectedTallyItemId = firstItem.id;
+            _selectedProduct = _resolveTallyProduct(firstItem);
+            _activeFilterModelId = _selectedProduct!.id;
+            if (_selectedProduct!.hasDualSerial) {
+              _outwardUnitType = 'indoor';
+            }
+          }
           _loadingShops = false;
           _loadingProducts = false;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to load metadata: $e')),
-        );
+        if (OfflineManager().isOnline) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to load metadata: $e')),
+          );
+        }
       }
     }
   }
@@ -990,6 +1008,155 @@ class _OutwardScreenState extends State<OutwardScreen> {
     return null;
   }
 
+  /// Summarizes required billed units vs currently scanned serials for each distinct product in [_tallyVoucher].
+  List<({Product prod, TallyVoucherItem item, int billedUnits, int targetSerials, int scannedTotal, int inScanned, int outScanned})>
+      _getTallyModelProgressList() {
+    if (_tallyVoucher == null) return [];
+    final Map<String, ({Product prod, TallyVoucherItem item, int billedUnits})> grouped = {};
+    final List<String> order = [];
+    for (final item in _tallyVoucher!.items) {
+      final prod = _resolveTallyProduct(item);
+      final key = prod.id.toLowerCase();
+      final qty = item.quantity.toInt();
+      if (grouped.containsKey(key)) {
+        final prev = grouped[key]!;
+        grouped[key] = (prod: prev.prod, item: prev.item, billedUnits: prev.billedUnits + qty);
+      } else {
+        grouped[key] = (prod: prod, item: item, billedUnits: qty);
+        order.add(key);
+      }
+    }
+
+    return order.map((key) {
+      final entry = grouped[key]!;
+      final prod = entry.prod;
+      final isDual = prod.hasDualSerial;
+      final targetSerials = isDual ? (entry.billedUnits * 2) : entry.billedUnits;
+      final scannedTotal = _getScannedCountForProduct(prod);
+      final inScanned = _getScannedCountForProductAndUnit(prod, unitType: 'indoor');
+      final outScanned = _getScannedCountForProductAndUnit(prod, unitType: 'outdoor');
+      return (
+        prod: prod,
+        item: entry.item,
+        billedUnits: entry.billedUnits,
+        targetSerials: targetSerials,
+        scannedTotal: scannedTotal,
+        inScanned: inScanned,
+        outScanned: outScanned,
+      );
+    }).toList();
+  }
+
+  int _getBilledUnitsForProduct(Product targetProd, TallyVoucherItem fallbackItem) {
+    final progress = _getTallyModelProgressList();
+    for (final entry in progress) {
+      if (entry.prod.id.toLowerCase() == targetProd.id.toLowerCase()) {
+        return entry.billedUnits;
+      }
+    }
+    return fallbackItem.quantity.toInt();
+  }
+
+  bool _isTallyModelComplete(
+      ({Product prod, TallyVoucherItem item, int billedUnits, int targetSerials, int scannedTotal, int inScanned, int outScanned}) entry) {
+    if (entry.billedUnits <= 0) return true;
+    if (entry.scannedTotal < entry.targetSerials) return false;
+    if (entry.prod.hasDualSerial) {
+      return entry.inScanned >= entry.billedUnits && entry.outScanned >= entry.billedUnits;
+    }
+    return true;
+  }
+
+  /// If [justUpdatedProd] has completed all required serials for the Tally bill,
+  /// automatically jump to the next unscanned / incomplete model in the bill.
+  void _autoAdvanceIfTallyModelComplete(Product justUpdatedProd) {
+    if (_tallyVoucher == null) return;
+    final progress = _getTallyModelProgressList();
+    if (progress.isEmpty) return;
+
+    final currentIdx = progress.indexWhere((e) => e.prod.id.toLowerCase() == justUpdatedProd.id.toLowerCase());
+    if (currentIdx == -1) return;
+
+    final currentEntry = progress[currentIdx];
+    if (!_isTallyModelComplete(currentEntry)) return;
+
+    // Search forward from the completed model first, then wrap around
+    int? nextIdx;
+    for (int offset = 1; offset < progress.length; offset++) {
+      final candidateIdx = (currentIdx + offset) % progress.length;
+      if (!_isTallyModelComplete(progress[candidateIdx])) {
+        nextIdx = candidateIdx;
+        break;
+      }
+    }
+
+    if (nextIdx != null) {
+      final next = progress[nextIdx];
+      setState(() {
+        _selectedProduct = next.prod;
+        _selectedTallyItemId = next.item.id;
+        _activeFilterModelId = next.prod.id;
+        if (next.prod.hasDualSerial) {
+          _outwardUnitType = (next.inScanned < next.billedUnits) ? 'indoor' : 'outdoor';
+        }
+      });
+      _showToast(
+        '✓ ${justUpdatedProd.model} complete! Switched to ${next.prod.model} (${next.scannedTotal}/${next.targetSerials})',
+        const Color(0xFF0284C7),
+      );
+    } else if (progress.every(_isTallyModelComplete)) {
+      _showToast(
+        '✓ All models in Bill ${_tallyVoucher!.voucherNumber} scanned! Ready to submit.',
+        const Color(0xFF059669),
+      );
+    }
+  }
+
+  /// Validates that adding one more serial for [targetProd] stays within billed quantity
+  /// and dual-unit Indoor/Outdoor targets on the active Tally bill.
+  bool _checkTallyQuotaAllowed(Product targetProd, TallyVoucherItem billItemForProd, String? unitType) {
+    final billedUnits = _getBilledUnitsForProduct(targetProd, billItemForProd);
+    final isDual = targetProd.hasDualSerial;
+    final targetSerials = isDual ? (billedUnits * 2) : billedUnits;
+    final scannedTotal = _getScannedCountForProduct(targetProd);
+    final inScanned = _getScannedCountForProductAndUnit(targetProd, unitType: 'indoor');
+    final outScanned = _getScannedCountForProductAndUnit(targetProd, unitType: 'outdoor');
+
+    if (scannedTotal >= targetSerials && targetSerials > 0) {
+      HapticFeedback.heavyImpact();
+      SoundService().playErrorSound();
+      _showSimpleAlert(
+        'Target Quantity Reached',
+        'All $targetSerials serials for $billedUnits unit(s) of "${targetProd.model}" in Tally Bill ${_tallyVoucher!.voucherNumber} have already been scanned ($scannedTotal/$targetSerials${isDual ? ": $inScanned Indoor, $outScanned Outdoor" : ""}).\n\nCannot scan extra units.',
+      );
+      return false;
+    }
+
+    if (isDual && billedUnits > 0 && unitType != null) {
+      final u = unitType.toLowerCase();
+      if (u == 'indoor' && inScanned >= billedUnits) {
+        HapticFeedback.heavyImpact();
+        SoundService().playErrorSound();
+        _showSimpleAlert(
+          'Indoor Target Reached',
+          'All $billedUnits Indoor unit(s) of "${targetProd.model}" have already been scanned ($inScanned/$billedUnits).\n\nPlease switch to Outdoor to scan the remaining ${billedUnits - outScanned} Outdoor unit(s).',
+        );
+        return false;
+      }
+      if (u == 'outdoor' && outScanned >= billedUnits) {
+        HapticFeedback.heavyImpact();
+        SoundService().playErrorSound();
+        _showSimpleAlert(
+          'Outdoor Target Reached',
+          'All $billedUnits Outdoor unit(s) of "${targetProd.model}" have already been scanned ($outScanned/$billedUnits).\n\nPlease switch to Indoor to scan the remaining ${billedUnits - inScanned} Indoor unit(s).',
+        );
+        return false;
+      }
+    }
+
+    return true;
+  }
+
   /// Strictly only models parsed from this specific Tally bill
   List<Product> get _tallyBillProducts {
     if (_tallyVoucher == null) return [];
@@ -1234,7 +1401,10 @@ class _OutwardScreenState extends State<OutwardScreen> {
       }
 
       // =========================================================================
-      // STRICT TALLY BILL ENFORCEMENT: ONLY MODELS IN THIS BILL MAY BE SCANNED
+      // TALLY BILL ENFORCEMENT:
+      //  - Models IN this Tally bill can accept BOTH matched & unmatched serials.
+      //  - Serials belonging to a DIFFERENT model NOT in this bill are rejected.
+      //  - Billed unit quotas (and Indoor/Outdoor targets) are strictly enforced.
       // =========================================================================
       if (_tallyVoucher != null) {
         // 1. If serial belongs to a known registered product in the warehouse
@@ -1257,42 +1427,21 @@ class _OutwardScreenState extends State<OutwardScreen> {
             return; // STRICTLY REJECTED!
           }
 
-          // Check B: Has the target quantity for this model already been reached?
-          final billedUnits = billItemForProd.quantity.toInt();
-          final isDual = targetProd.hasDualSerial;
-          final targetSerials = isDual ? (billedUnits * 2) : billedUnits;
-          final scannedTotal = _getScannedCountForProduct(targetProd);
-          final inScanned = _getScannedCountForProductAndUnit(targetProd, unitType: 'indoor');
-          final outScanned = _getScannedCountForProductAndUnit(targetProd, unitType: 'outdoor');
-
-          if (scannedTotal >= targetSerials && targetSerials > 0) {
-            HapticFeedback.heavyImpact();
-            SoundService().playErrorSound();
-            _showSimpleAlert(
-              'Target Quantity Reached',
-              'All $targetSerials serials for $billedUnits unit(s) of "${targetProd.model}" in Tally Bill ${_tallyVoucher!.voucherNumber} have already been scanned ($scannedTotal/$targetSerials${isDual ? ": $inScanned Indoor, $outScanned Outdoor" : ""}).\n\nCannot scan extra units.',
-            );
-            return; // STRICTLY REJECTED!
+          final String? unitType = (res['unit_type'] as String?) ?? (targetProd.hasDualSerial ? _outwardUnitType : null);
+          if (!_checkTallyQuotaAllowed(targetProd, billItemForProd, unitType)) {
+            return;
           }
 
-          if (isDual && billedUnits > 0) {
-            if (_outwardUnitType == 'indoor' && inScanned >= billedUnits) {
-              HapticFeedback.heavyImpact();
-              SoundService().playErrorSound();
-              _showSimpleAlert(
-                'Indoor Target Reached',
-                'All $billedUnits Indoor unit(s) of "${targetProd.model}" have already been scanned ($inScanned/$billedUnits).\n\nPlease toggle to Outdoor to scan the remaining ${billedUnits - outScanned} Outdoor unit(s).',
-              );
-              return; // STRICTLY REJECTED!
-            }
-            if (_outwardUnitType == 'outdoor' && outScanned >= billedUnits) {
-              HapticFeedback.heavyImpact();
-              SoundService().playErrorSound();
-              _showSimpleAlert(
-                'Outdoor Target Reached',
-                'All $billedUnits Outdoor unit(s) of "${targetProd.model}" have already been scanned ($outScanned/$billedUnits).\n\nPlease toggle to Indoor to scan the remaining ${billedUnits - inScanned} Indoor unit(s).',
-              );
-              return; // STRICTLY REJECTED!
+          if ((caseVal == 3 || caseName == 'status_warning') && !isDamaged) {
+            HapticFeedback.heavyImpact();
+            SoundService().playErrorSound();
+            final proceed = await _showCase3StatusWarningDialog(
+              cleanSerial,
+              msg ?? 'Unit is not currently marked available.',
+              isDamaged: false,
+            );
+            if (proceed != true) {
+              return;
             }
           }
 
@@ -1307,19 +1456,19 @@ class _OutwardScreenState extends State<OutwardScreen> {
           }
 
           // Automatically add serial directly to its matching model in this Tally bill
-          final unitType = (res['unit_type'] as String?) ?? (targetProd.hasDualSerial ? _outwardUnitType : null);
           if (!_scannedItems.any((item) => item.serialNumber == cleanSerial)) {
             final seq = _sequenceCounter++;
             _scannedSerialSet.add(cleanSerial);
+            final bool isStatusWarn = isDamaged || caseVal == 3 || caseName == 'status_warning';
             setState(() {
               _scannedItems.insert(
                 0,
                 OutwardScanResult(
                   serialNumber: cleanSerial,
                   product: targetProd,
-                  caseType: isDamaged ? OutwardCase.statusWarning : OutwardCase.matched,
+                  caseType: isStatusWarn ? OutwardCase.statusWarning : OutwardCase.matched,
                   isMatched: true,
-                  isFlaggedForReview: isDamaged,
+                  isFlaggedForReview: isStatusWarn,
                   warningMessage: isDamaged ? 'Damaged item added after confirmation.' : msg,
                   unitType: unitType,
                   sequenceNumber: seq,
@@ -1335,10 +1484,11 @@ class _OutwardScreenState extends State<OutwardScreen> {
             } else {
               _showToast('Added $cleanSerial (${targetProd.model})', const Color(0xFF059669));
             }
+            _autoAdvanceIfTallyModelComplete(targetProd);
           }
           return; // Processed and added to matching Tally bill model!
         }
-        // 2. If backend reported a model mismatch (Case 4), but model is not in this Tally bill
+        // 2. If backend reported a model mismatch (Case 4), model is not in this Tally bill
         else if (caseVal == 4 || caseName == 'model_mismatch') {
           HapticFeedback.heavyImpact();
           SoundService().playErrorSound();
@@ -1354,20 +1504,59 @@ class _OutwardScreenState extends State<OutwardScreen> {
           );
           return; // STRICTLY REJECTED!
         }
-        // 3. Serial does NOT exist for ANY model in this Tally bill:
+        // 3. Unmatched / pre-go-live serial (not registered under any model in GA Stock):
+        //    Allowed under the currently selected Tally bill model within its billed quota!
         else {
-          HapticFeedback.heavyImpact();
-          SoundService().playErrorSound();
-          _showToast(
-            'Error: Serial "$cleanSerial" does not exist for any model in this bill',
-            const Color(0xFFDC2626),
-          );
-          _showSimpleAlert(
-            'Serial Not Found in Bill',
-            'Serial "$cleanSerial" does not exist in stock for any model in Tally Bill ${_tallyVoucher!.voucherNumber}.\n\nStrictly only serials registered in GA Stock for the models in this bill can be scanned.',
-            autoDismissDuration: const Duration(seconds: 12),
-          );
-          return; // STRICTLY REJECTED! NEVER ADD UNTRACKED / NON-EXISTENT SERIALS IN TALLY MODE!
+          Product? targetProd = _selectedProduct;
+          if (targetProd == null && _tallyVoucher!.items.isNotEmpty) {
+            targetProd = _resolveTallyProduct(_tallyVoucher!.items.first);
+            setState(() {
+              _selectedProduct = targetProd;
+              _selectedTallyItemId = _tallyVoucher!.items.first.id;
+              _activeFilterModelId = targetProd!.id;
+            });
+          }
+          final billItemForProd = targetProd != null ? _findTallyItemForProduct(targetProd) : null;
+          if (targetProd == null || billItemForProd == null) {
+            HapticFeedback.heavyImpact();
+            SoundService().playErrorSound();
+            _showSimpleAlert(
+              'Select Bill Model First',
+              'Please select a model from Tally Bill ${_tallyVoucher!.voucherNumber} before scanning an unmatched serial.',
+            );
+            return;
+          }
+
+          final Product unmatchedProd = targetProd;
+          final String? unitType = unmatchedProd.hasDualSerial ? _outwardUnitType : null;
+          if (!_checkTallyQuotaAllowed(unmatchedProd, billItemForProd, unitType)) {
+            return;
+          }
+
+          HapticFeedback.lightImpact();
+          SoundService().playScannerBeep();
+          if (!_scannedItems.any((item) => item.serialNumber == cleanSerial)) {
+            final seq = _sequenceCounter++;
+            _scannedSerialSet.add(cleanSerial);
+            setState(() {
+              _scannedItems.insert(
+                0,
+                OutwardScanResult(
+                  serialNumber: cleanSerial,
+                  product: unmatchedProd,
+                  caseType: OutwardCase.recordedOnly,
+                  isMatched: false,
+                  warningMessage: 'Old pre-go-live stock recorded. Never blocked.',
+                  unitType: unitType,
+                  sequenceNumber: seq,
+                ),
+              );
+              _lastScanFeedback = '✓ Scanned #$seq (Recorded Only): $cleanSerial • ${unmatchedProd.brand} ${unmatchedProd.model}';
+            });
+            _showToast('Recorded $cleanSerial under ${unmatchedProd.model}', const Color(0xFF475569));
+            _autoAdvanceIfTallyModelComplete(unmatchedProd);
+          }
+          return;
         }
       } else {
         // Non-Tally manual dispatch: upgrade placeholder product if applicable
@@ -1429,21 +1618,6 @@ class _OutwardScreenState extends State<OutwardScreen> {
 
       // --- CASE 2: RECORDED ONLY (Unmatched pre-go-live stock) ---
       else if (caseVal == 2 || caseName == 'unmatched') {
-        if (_tallyVoucher != null) {
-          HapticFeedback.heavyImpact();
-          SoundService().playErrorSound();
-          _showToast(
-            'Error: Serial "$cleanSerial" does not exist for any model in this bill',
-            const Color(0xFFDC2626),
-          );
-          _showSimpleAlert(
-            'Serial Not Found in Bill',
-            'Serial "$cleanSerial" does not exist in stock for any model in Tally Bill ${_tallyVoucher!.voucherNumber}.\n\nStrictly only serials registered in GA Stock for the models in this bill can be scanned.',
-            autoDismissDuration: const Duration(seconds: 12),
-          );
-          return;
-        }
-
         HapticFeedback.lightImpact();
         final unitType = _selectedProduct?.hasDualSerial == true ? _outwardUnitType : null;
         if (!_scannedItems.any((item) => item.serialNumber == cleanSerial)) {
@@ -2847,6 +3021,105 @@ class _OutwardScreenState extends State<OutwardScreen> {
   void _onPressSubmitDispatch() {
     if (_selectedShop == null || _scannedItems.isEmpty) return;
 
+    // For Tally bills, ensure every model in the bill has all required units scanned
+    if (_tallyVoucher != null) {
+      final progress = _getTallyModelProgressList();
+      final incomplete = progress.where((e) => !_isTallyModelComplete(e)).toList();
+      if (incomplete.isNotEmpty) {
+        HapticFeedback.heavyImpact();
+        SoundService().playErrorSound();
+        final firstMissing = incomplete.first;
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706), size: 26),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'All Bill Models Not Scanned',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Tally Bill ${_tallyVoucher!.voucherNumber} has ${incomplete.length} model(s) with remaining units to scan:',
+                    style: const TextStyle(fontSize: 13, color: Color(0xFF334155), height: 1.4),
+                  ),
+                  const SizedBox(height: 12),
+                  ...incomplete.map((m) {
+                    final isDual = m.prod.hasDualSerial;
+                    final statusText = isDual
+                        ? 'Scanned ${m.scannedTotal}/${m.targetSerials} (In: ${m.inScanned}/${m.billedUnits}, Out: ${m.outScanned}/${m.billedUnits})'
+                        : 'Scanned ${m.scannedTotal}/${m.targetSerials}';
+                    return Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFFBEB),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFDE68A)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${m.prod.brand} ${m.prod.model}'.trim(),
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF92400E)),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            statusText,
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFB45309)),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF3C3489),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                label: Text('Scan ${firstMissing.prod.model}'),
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  setState(() {
+                    _selectedProduct = firstMissing.prod;
+                    _selectedTallyItemId = firstMissing.item.id;
+                    _activeFilterModelId = firstMissing.prod.id;
+                    if (firstMissing.prod.hasDualSerial) {
+                      _outwardUnitType = (firstMissing.inScanned < firstMissing.billedUnits) ? 'indoor' : 'outdoor';
+                    }
+                  });
+                },
+              ),
+            ],
+          ),
+        );
+        return;
+      }
+    }
+
     // Group items by product ID
     final Map<String, List<OutwardScanResult>> byProduct = {};
     for (final item in _scannedItems) {
@@ -3363,6 +3636,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
       'delivery_reference': deliveryRef.isEmpty ? null : deliveryRef,
       'remarks': remarks.isEmpty ? null : remarks,
       'client_request_id': _dispatchRequestId,
+      if (_tallyVoucher != null) 'tally_voucher_id': _tallyVoucher!.id,
     };
 
     final bool hasOfflineShop = _selectedShop!.id.startsWith('offline_');
@@ -3374,6 +3648,13 @@ class _OutwardScreenState extends State<OutwardScreen> {
       }
       OfflineManager().markOffline();
       await OfflineManager().queueDispatch(dispatchPayload);
+      if (_tallyVoucher != null) {
+        await OfflineManager().markTallyVoucherProcessedLocally(
+          voucherId: _tallyVoucher!.id,
+          billNumber: billNumber.isEmpty ? _tallyVoucher!.voucherNumber : billNumber,
+        );
+        _api.tallyBillProcessedNotifier.value = _tallyVoucher!.id;
+      }
       await SessionRecoveryService().clearDraft();
       _dispatchRequestId = null;
       if (!mounted) return;
@@ -3415,7 +3696,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Bill  for  saved offline.',
+                        '${billNumber.isNotEmpty ? "Bill $billNumber" : "Dispatch"} for ${_selectedShop!.name} saved offline.',
                         style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF1E3A8A), fontSize: 13),
                       ),
                     ),
@@ -3506,7 +3787,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Connecting to server for Bill ...',
+                  billNumber.isNotEmpty ? 'Connecting to server for Bill $billNumber...' : 'Connecting to server...',
                   textAlign: TextAlign.center,
                   style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                 ),
@@ -3536,7 +3817,9 @@ class _OutwardScreenState extends State<OutwardScreen> {
       final isAlive = await OfflineManager().checkServerHealth(timeoutSeconds: 3);
       if (!isAlive) {
         if (!isSavingOfflineManually) {
-          await saveOfflineAndExit(loadingCtx);
+          if (loadingCtx != null && loadingCtx!.mounted) {
+            await saveOfflineAndExit(loadingCtx);
+          }
         }
         return;
       }
@@ -3551,7 +3834,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
         tallyVoucherId: _tallyVoucher?.id,
       ).timeout(const Duration(seconds: 10));
 
-      if (loadingCtx != null && Navigator.canPop(loadingCtx!)) {
+      if (loadingCtx != null && loadingCtx!.mounted && Navigator.canPop(loadingCtx!)) {
         Navigator.pop(loadingCtx!);
       }
 
@@ -3740,7 +4023,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
       Navigator.pop(context, true);
     } catch (e) {
       if (isSavingOfflineManually) return;
-      if (loadingCtx != null && Navigator.canPop(loadingCtx!)) {
+      if (loadingCtx != null && loadingCtx!.mounted && Navigator.canPop(loadingCtx!)) {
         Navigator.pop(loadingCtx!);
       }
       if (!mounted) return;
@@ -3861,6 +4144,13 @@ class _OutwardScreenState extends State<OutwardScreen> {
           description: 'Outward: ${_selectedShop!.name} (${_scannedItems.length} units, ${byProduct.length} models)',
         );
         await _queue.enqueue(batch);
+        if (_tallyVoucher != null) {
+          await OfflineManager().markTallyVoucherProcessedLocally(
+            voucherId: _tallyVoucher!.id,
+            billNumber: billNumber.isEmpty ? _tallyVoucher!.voucherNumber : billNumber,
+          );
+          _api.tallyBillProcessedNotifier.value = _tallyVoucher!.id;
+        }
         await SessionRecoveryService().clearDraft();
         _dispatchRequestId = null;
         if (!mounted) return;
@@ -4025,7 +4315,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
         if (didPop) return;
         final canPop = await _handleWillPop();
         if (canPop) {
-          if (!mounted) return;
+          if (!context.mounted) return;
           Navigator.of(context).pop();
         }
       },
@@ -4050,7 +4340,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
               onPressed: () async {
                 final canPop = await _handleWillPop();
                 if (canPop) {
-                  if (!mounted) return;
+                  if (!context.mounted) return;
                   Navigator.of(context).pop();
                 }
               },
@@ -5356,7 +5646,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
               : context.isLandscapeTablet
                   ? GridView.builder(
                       controller: _scanListScrollController,
-                      cacheExtent: 250.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(250.0),
                       physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
                       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -5372,7 +5662,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
                     )
                   : ListView.builder(
                       controller: _scanListScrollController,
-                      cacheExtent: 250.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(250.0),
                       physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                       padding: EdgeInsets.symmetric(
                         horizontal: context.isTablet ? 24 : 14,

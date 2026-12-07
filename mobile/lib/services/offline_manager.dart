@@ -24,6 +24,8 @@ class OfflineManager {
   List<Product> _products = [];
   List<Category> _categories = [];
   List<Shop> _shops = [];
+  List<TallySalesVoucher> _tallyVouchers = [];
+  final Set<String> _locallyProcessedTallyKeys = {};
   List<Map<String, dynamic>> _queuedDispatches = [];
 
   StreamSubscription? _wsSubscription;
@@ -38,7 +40,36 @@ class OfflineManager {
   List<Product> get products => _products;
   List<Category> get categories => _categories;
   List<Shop> get shops => _shops;
+  List<TallySalesVoucher> get tallyVouchers {
+    final todayStr = _todayIsoStr();
+    return _tallyVouchers.where((v) {
+      if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
+      if (isLocallyProcessedVoucher(v)) return false;
+      final d = v.voucherDate.trim();
+      return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
+    }).toList();
+  }
   int get pendingDispatchCount => _queuedDispatches.length;
+
+  static String _todayIsoStr() {
+    final now = DateTime.now();
+    return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  bool isLocallyProcessedVoucher(TallySalesVoucher v) {
+    final idKey = v.id.trim().toLowerCase();
+    final numKey = v.voucherNumber.trim().toLowerCase();
+    return (idKey.isNotEmpty && _locallyProcessedTallyKeys.contains(idKey)) ||
+        (numKey.isNotEmpty && _locallyProcessedTallyKeys.contains(numKey));
+  }
+
+  TallySalesVoucher? getTallyVoucherById(String id) {
+    final target = id.trim().toLowerCase();
+    for (final v in _tallyVouchers) {
+      if (v.id.trim().toLowerCase() == target) return v;
+    }
+    return null;
+  }
   Product? getProductById(String id) {
     try {
       return _products.firstWhere((p) => p.id.toLowerCase() == id.toLowerCase());
@@ -158,7 +189,34 @@ class OfflineManager {
         } catch (_) {}
       }
 
-      debugPrint('[OfflineManager] Loaded ${_serials.length} cached serials, ${_products.length} products, ${_categories.length} categories, ${_shops.length} shops');
+      // 6. Locally processed Tally keys (from offline dispatches awaiting sync)
+      final tpJson = prefs.getString('cache_tally_processed_keys_json');
+      if (tpJson != null) {
+        try {
+          final List list = jsonDecode(tpJson);
+          _locallyProcessedTallyKeys
+            ..clear()
+            ..addAll(list.map((e) => e.toString().trim().toLowerCase()).where((e) => e.isNotEmpty));
+        } catch (_) {}
+      }
+
+      // 7. Cached Tally sales vouchers (current day)
+      final tvJson = prefs.getString('cache_tally_vouchers_json');
+      if (tvJson != null) {
+        try {
+          final List list = jsonDecode(tvJson);
+          final todayStr = _todayIsoStr();
+          _tallyVouchers = list
+              .map((e) => TallySalesVoucher.fromJson(Map<String, dynamic>.from(e as Map)))
+              .where((v) {
+                final d = v.voucherDate.trim();
+                return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
+              })
+              .toList();
+        } catch (_) {}
+      }
+
+      debugPrint('[OfflineManager] Loaded ${_serials.length} cached serials, ${_products.length} products, ${_categories.length} categories, ${_shops.length} shops, ${_tallyVouchers.length} tally bills');
     } catch (e) {
       debugPrint('[OfflineManager] Error loading offline cache: $e');
     }
@@ -328,6 +386,108 @@ class OfflineManager {
     SharedPreferences.getInstance().then((prefs) {
       prefs.setString('cache_categories_json', jsonEncode(_categories.map((c) => c.toJson()).toList()));
     }).catchError((_) {});
+  }
+
+  Future<void> saveTallyVouchers(List<TallySalesVoucher> vouchers) async {
+    final todayStr = _todayIsoStr();
+    final serverIds = <String>{};
+    final serverNums = <String>{};
+    for (final v in vouchers) {
+      if (v.id.isNotEmpty) serverIds.add(v.id.trim().toLowerCase());
+      if (v.voucherNumber.isNotEmpty) serverNums.add(v.voucherNumber.trim().toLowerCase());
+    }
+    // Only preserve locally processed locks if there is no queued dispatch left or voucher is still in pending server list
+    _tallyVouchers = vouchers.where((v) {
+      if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
+      if (isLocallyProcessedVoucher(v)) return false;
+      final d = v.voucherDate.trim();
+      return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
+    }).toList();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'cache_tally_vouchers_json',
+        jsonEncode(_tallyVouchers.map((v) => v.toJson()).toList()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> upsertTallyVoucher(TallySalesVoucher voucher) async {
+    if (voucher.isProcessed || voucher.isCancelled || voucher.isDeleted) {
+      await removeTallyVoucherLocally(voucherId: voucher.id, billNumber: voucher.voucherNumber);
+      return;
+    }
+    final todayStr = _todayIsoStr();
+    final d = voucher.voucherDate.trim();
+    if (d.isNotEmpty && !(d.length >= 10 && d.substring(0, 10) == todayStr)) {
+      return;
+    }
+    if (isLocallyProcessedVoucher(voucher)) return;
+
+    _tallyVouchers.removeWhere((v) =>
+        v.id == voucher.id ||
+        v.voucherNumber.trim().toLowerCase() == voucher.voucherNumber.trim().toLowerCase());
+    _tallyVouchers.insert(0, voucher);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'cache_tally_vouchers_json',
+        jsonEncode(_tallyVouchers.map((v) => v.toJson()).toList()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> markTallyVoucherProcessedLocally({
+    String? voucherId,
+    String? billNumber,
+    bool keepLockUntilSynced = true,
+  }) async {
+    final idKey = voucherId?.trim().toLowerCase();
+    final numKey = billNumber?.trim().toLowerCase();
+    if (keepLockUntilSynced) {
+      if (idKey != null && idKey.isNotEmpty) _locallyProcessedTallyKeys.add(idKey);
+      if (numKey != null && numKey.isNotEmpty) _locallyProcessedTallyKeys.add(numKey);
+    }
+    _tallyVouchers.removeWhere((v) =>
+        (idKey != null && idKey.isNotEmpty && v.id.trim().toLowerCase() == idKey) ||
+        (numKey != null && numKey.isNotEmpty && v.voucherNumber.trim().toLowerCase() == numKey));
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'cache_tally_vouchers_json',
+        jsonEncode(_tallyVouchers.map((v) => v.toJson()).toList()),
+      );
+      await prefs.setString(
+        'cache_tally_processed_keys_json',
+        jsonEncode(_locallyProcessedTallyKeys.toList()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> removeTallyVoucherLocally({String? voucherId, String? billNumber}) async {
+    await markTallyVoucherProcessedLocally(
+      voucherId: voucherId,
+      billNumber: billNumber,
+      keepLockUntilSynced: false,
+    );
+  }
+
+  Future<void> clearProcessedTallyLock({String? voucherId, String? billNumber}) async {
+    bool changed = false;
+    final idKey = voucherId?.trim().toLowerCase();
+    final numKey = billNumber?.trim().toLowerCase();
+    if (idKey != null && _locallyProcessedTallyKeys.remove(idKey)) changed = true;
+    if (numKey != null && _locallyProcessedTallyKeys.remove(numKey)) changed = true;
+    if (changed) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+          'cache_tally_processed_keys_json',
+          jsonEncode(_locallyProcessedTallyKeys.toList()),
+        );
+      } catch (_) {}
+    }
   }
 
   /// Records an inward-scanned serial directly into local offline inventory cache
@@ -616,6 +776,20 @@ class OfflineManager {
         _setOnlineStatus(true);
         syncStatusNotifier.value = 'Data up to date';
         debugPrint('[OfflineManager] Snapshot successfully synced! Products: ${_products.length}, Categories: ${_categories.length}, Shops: ${_shops.length}, Serials: ${_serials.length}');
+
+        // Silently refresh today's pending Tally bills so they are cached on disk for offline scanning
+        try {
+          final now = DateTime.now();
+          final today = DateTime(now.year, now.month, now.day);
+          await api.getTallyVouchers(
+            fromDate: today,
+            toDate: today,
+            isProcessed: false,
+            isCancelled: false,
+            limit: 150,
+            forceRefresh: true,
+          );
+        } catch (_) {}
       } else {
         debugPrint('[OfflineManager] Snapshot returned HTTP ${res.statusCode}: ${res.body}');
       }
@@ -1041,6 +1215,15 @@ class OfflineManager {
           }
         }
       }
+    }
+
+    final tallyVchId = dispatchPayload['tally_voucher_id']?.toString();
+    final tallyBillNo = dispatchPayload['bill_number']?.toString();
+    if ((tallyVchId != null && tallyVchId.isNotEmpty) || (tallyBillNo != null && tallyBillNo.isNotEmpty)) {
+      await markTallyVoucherProcessedLocally(
+        voucherId: tallyVchId,
+        billNumber: tallyBillNo,
+      );
     }
 
     // Enqueue into OfflineQueueService so it is fully inspectable in OfflineQueueScreen

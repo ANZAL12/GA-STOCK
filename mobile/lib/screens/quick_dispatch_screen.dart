@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/api_service.dart';
@@ -1471,7 +1472,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
         }
 
         await SessionRecoveryService().clearDraft();
-        if (!mounted) return;
+        if (!context.mounted) return;
         Navigator.of(context).pop();
       },
       child: Scaffold(
@@ -1512,7 +1513,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
                   return;
                 }
                 await SessionRecoveryService().clearDraft();
-                if (!mounted) return;
+                if (!context.mounted) return;
                 Navigator.of(context).pop();
               },
             ),
@@ -2141,7 +2142,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
                   ? GridView.builder(
                       key: const PageStorageKey('quick_dispatch_scanned_grid'),
                       controller: _scrollController,
-                      cacheExtent: 600.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(600.0),
                       addAutomaticKeepAlives: false,
                       addRepaintBoundaries: true,
                       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
@@ -2157,7 +2158,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
                   : ListView.separated(
                       key: const PageStorageKey('quick_dispatch_scanned_list'),
                       controller: _scrollController,
-                      cacheExtent: 600.0,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(600.0),
                       addAutomaticKeepAlives: false,
                       addRepaintBoundaries: true,
                       padding: EdgeInsets.symmetric(horizontal: isTablet ? 24 : 16, vertical: 4),

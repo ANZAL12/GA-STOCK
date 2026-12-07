@@ -1064,6 +1064,7 @@ class OfflineQueueService {
               deliveryReference: item.payload['delivery_reference'],
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
+              tallyVoucherId: item.payload['tally_voucher_id']?.toString(),
             );
           } else {
             await api.submitOutwardBatch(
@@ -1077,8 +1078,22 @@ class OfflineQueueService {
               deliveryReference: item.payload['delivery_reference'],
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
+              tallyVoucherId: item.payload['tally_voucher_id']?.toString(),
             );
           }
+          if (item.payload['tally_voucher_id'] != null) {
+            try {
+              await api.markTallyVoucherProcessed(
+                item.payload['tally_voucher_id'].toString(),
+                processed: true,
+                notes: 'Dispatched via GA STOCK Offline Queue',
+              );
+            } catch (_) {}
+          }
+          await OfflineManager().clearProcessedTallyLock(
+            voucherId: item.payload['tally_voucher_id']?.toString(),
+            billNumber: item.payload['bill_number']?.toString(),
+          );
         }
         await remove(item.id);
         synced++;

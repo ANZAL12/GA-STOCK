@@ -599,3 +599,162 @@ async def test_brand_separated_shop_gstin_auto_fill():
             await session.delete(shop_b)
             await session.commit()
 
+
+@pytest.mark.asyncio
+async def test_tally_current_day_created_invoice_filtering():
+    """
+    Verify:
+    1. build_sales_vouchers_request always includes SVFROMDATE/SVTODATE and date filters
+       even when alter_id > 0, and restricts InvFilt to $$IsSales:$VoucherTypeName.
+    2. parse_sales_vouchers ignores non-invoice/non-sales voucher types (Sales Order, Credit Note, Purchase).
+    3. perform_sync ignores comp_start (FY start) and syncs strictly current-day invoices incrementally.
+    4. list_sales_vouchers with today's from_date/to_date excludes older voucher_date rows
+       even if created_at is today.
+    """
+    from datetime import timedelta
+    from unittest.mock import AsyncMock, patch
+    from app.services.tally_service import TallyHttpClient
+    from app.models.shop import Shop
+
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+
+    # 1. XML builder invariants
+    req_xml = TallyXmlBuilder.build_sales_vouchers_request(
+        company_name="Global Agencies",
+        from_date=today,
+        to_date=today,
+        alter_id=500,
+    )
+    today_yyyymmdd = today.strftime("%Y%m%d")
+    assert f"<SVFROMDATE>{today_yyyymmdd}</SVFROMDATE>" in req_xml
+    assert f"<SVTODATE>{today_yyyymmdd}</SVTODATE>" in req_xml
+    assert "<FILTER>AlterFilt</FILTER>" in req_xml
+    assert "<FILTER>FromDateFilt</FILTER>" in req_xml
+    assert "<FILTER>ToDateFilt</FILTER>" in req_xml
+    assert "$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)" in req_xml
+
+    # 2. Parser skips Sales Order / Credit Note / Purchase
+    mixed_xml = f"""<ENVELOPE>
+  <BODY><DATA><COLLECTION>
+    <VOUCHER VCHTYPE="Sales Order" ACTION="Create">
+      <DATE>{today_yyyymmdd}</DATE>
+      <GUID>guid-so-1</GUID>
+      <VOUCHERTYPENAME>Sales Order</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>SO-001</VOUCHERNUMBER>
+      <PARTYNAME>Order Party</PARTYNAME>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Item A</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+    <VOUCHER VCHTYPE="Credit Note" ACTION="Create">
+      <DATE>{today_yyyymmdd}</DATE>
+      <GUID>guid-cn-1</GUID>
+      <VOUCHERTYPENAME>Credit Note</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>CN-001</VOUCHERNUMBER>
+      <PARTYNAME>CN Party</PARTYNAME>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Item A</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+  </COLLECTION></DATA></BODY>
+</ENVELOPE>"""
+    assert TallyXmlParser.parse_sales_vouchers(mixed_xml) == []
+
+    # 3. perform_sync strictly keeps today's invoices and skips yesterday's altered bills
+    run_id = uuid.uuid4().hex[:6]
+    yest_yyyymmdd = yesterday.strftime("%Y%m%d")
+    sync_xml = f"""<ENVELOPE>
+  <BODY><DATA><COLLECTION>
+    <VOUCHER VCHTYPE="Sales" ACTION="Create">
+      <DATE>{today_yyyymmdd}</DATE>
+      <GUID>today-guid-{run_id}</GUID>
+      <ALTERID>90001</ALTERID>
+      <MASTERID>80001</MASTERID>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>INV/TDY/{run_id}</VOUCHERNUMBER>
+      <PARTYNAME>Today Customer {run_id}</PARTYNAME>
+      <ISCANCELLED>No</ISCANCELLED>
+      <ISDELETED>No</ISDELETED>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+    <VOUCHER VCHTYPE="Sales" ACTION="Alter">
+      <DATE>{yest_yyyymmdd}</DATE>
+      <GUID>yest-guid-{run_id}</GUID>
+      <ALTERID>90002</ALTERID>
+      <MASTERID>70001</MASTERID>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>INV/YEST/{run_id}</VOUCHERNUMBER>
+      <PARTYNAME>Yesterday Customer {run_id}</PARTYNAME>
+      <ISCANCELLED>No</ISCANCELLED>
+      <ISDELETED>No</ISDELETED>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+  </COLLECTION></DATA></BODY>
+</ENVELOPE>"""
+
+    captured_requests = []
+
+    async def fake_post_xml(host, port, xml_payload, tally_url=None, timeout=10.0):
+        captured_requests.append(xml_payload)
+        return sync_xml
+
+    fake_probes = [
+        ("127.0.0.1", 9000, None, True, "OK", [{"name": f"TestComp-{run_id}", "starting_from": "20260401"}])
+    ]
+
+    async with AsyncSessionLocal() as session:
+        old_cache = dict(TallySyncService._endpoint_alter_ids)
+        try:
+            with patch.object(TallyHttpClient, "probe_endpoints", AsyncMock(return_value=fake_probes)), \
+                 patch.object(TallyHttpClient, "post_xml", AsyncMock(side_effect=fake_post_xml)), \
+                 patch.object(TallySyncService, "get_tally_settings", return_value={"auto_sync": True, "enable_tally_1": True, "enable_tally_2": True}):
+                history = await TallySyncService.perform_sync(session, company_name=f"TestComp-{run_id}")
+                assert history is not None
+                assert history.status == "SUCCESS"
+                # Only today's invoice is created; yesterday's altered invoice is excluded
+                assert history.vouchers_created == 1
+                assert f"<SVFROMDATE>{today_yyyymmdd}</SVFROMDATE>" in captured_requests[0]
+                # Even though yesterday voucher was dropped, max AlterID still advanced past 90002
+                assert TallySyncService._endpoint_alter_ids.get(f"http://127.0.0.1:9000|TestComp-{run_id}") == 90002
+
+            # 4. Also insert an old-dated voucher whose created_at is today, and verify API strict date filter
+            old_vch = TallySalesVoucher(
+                guid=f"old-created-today-{run_id}",
+                voucher_number=f"INV/OLD/{run_id}",
+                voucher_date=yesterday,
+                voucher_type="Sales",
+                party_name=f"Old Bill Party {run_id}",
+                company_name=f"TestComp-{run_id}",
+                is_cancelled=False,
+                is_deleted=False,
+                is_processed=False,
+            )
+            session.add(old_vch)
+            await session.commit()
+
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                login_res = await client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@12345"})
+                assert login_res.status_code == 200
+                headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+                iso_today = today.isoformat()
+                v_res = await client.get(
+                    f"/api/v1/tally/sales-vouchers?q={run_id}&from_date={iso_today}&to_date={iso_today}&include_mock=true",
+                    headers=headers,
+                )
+                assert v_res.status_code == 200
+                returned_nums = [v["voucher_number"] for v in v_res.json()]
+                assert f"INV/TDY/{run_id}" in returned_nums
+                assert f"INV/OLD/{run_id}" not in returned_nums
+                assert f"INV/YEST/{run_id}" not in returned_nums
+        finally:
+            TallySyncService._endpoint_alter_ids.clear()
+            TallySyncService._endpoint_alter_ids.update(old_cache)
+            await session.execute(
+                delete(TallyVoucherItem).where(
+                    TallyVoucherItem.voucher_id.in_(
+                        select(TallySalesVoucher.id).where(TallySalesVoucher.guid.contains(run_id))
+                    )
+                )
+            )
+            await session.execute(delete(TallySalesVoucher).where(TallySalesVoucher.guid.contains(run_id)))
+            await session.execute(delete(Shop).where(Shop.name.contains(run_id)))
+            await session.commit()
+
+

@@ -12,6 +12,7 @@ modify any records in Tally Prime.
 =============================================================================
 """
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -70,30 +71,49 @@ def escape_xml(text: Optional[str]) -> str:
     )
 
 
+_ILLEGAL_XML_ENTITY_RE = re.compile(r'&#(?:[0-8]|1[1-2]|1[4-9]|[2-3][0-9]);')
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_XMLNS_RE = re.compile(r'xmlns:([A-Za-z_][\w.-]*)\s*=')
+_PREFIX_TAG_RE = re.compile(r'<(/?)([A-Za-z_][\w.-]*):(?=[A-Za-z_])')
+_KNOWN_UNBOUND_PREFIX_RE = re.compile(r'<(/?)(?:UDF|RC|VCH|STK):(?=[A-Za-z_])', re.IGNORECASE)
+
+
 def sanitize_tally_xml(xml_content: str) -> str:
     """
     Sanitizes Tally XML by stripping illegal XML character entity references
     (like &#4; in CSTFORMISSUETYPE), unprintable control characters, and
     undeclared XML namespace prefixes (like <UDF:...> emitted by TallyPrime
     without xmlns:UDF) that cause standard XML parsers to fail.
+    Optimized with fast substring early-exits to avoid scanning clean strings.
     """
     if not xml_content:
         return ""
-    # Strip illegal XML entity references &#0; through &#8;, &#11;, &#12;, &#14; through &#31;
-    s = re.sub(r'&#(?:[0-8]|1[1-2]|1[4-9]|[2-3][0-9]);', '', xml_content)
-    # Strip raw control characters except tab, newline, and carriage return
-    s = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', s)
-    # Strip undeclared namespace prefixes on tags (e.g. <UDF:VCHCREATEDAMT> -> <VCHCREATEDAMT>)
-    declared_ns = set(re.findall(r'xmlns:([A-Za-z_][\w.-]*)\s*=', s))
-    declared_ns.add("xml")
 
-    def _strip_unbound_prefix(match: re.Match) -> str:
-        slash, prefix = match.group(1), match.group(2)
-        if prefix in declared_ns:
-            return match.group(0)
-        return f"<{slash}"
+    s = xml_content
+    # 1. Fast guard: entity references (rare in clean XML)
+    if "&#" in s:
+        s = _ILLEGAL_XML_ENTITY_RE.sub('', s)
 
-    s = re.sub(r'<(/?)([A-Za-z_][\w.-]*):(?=[A-Za-z_])', _strip_unbound_prefix, s)
+    # 2. Fast guard: control characters
+    if _CONTROL_CHAR_RE.search(s):
+        s = _CONTROL_CHAR_RE.sub('', s)
+
+    # 3. Fast guard: undeclared namespace prefix
+    if ":" in s:
+        if "xmlns:" in s:
+            declared_ns = set(_XMLNS_RE.findall(s))
+            declared_ns.add("xml")
+
+            def _strip_unbound_prefix(match: re.Match) -> str:
+                slash, prefix = match.group(1), match.group(2)
+                if prefix in declared_ns:
+                    return match.group(0)
+                return f"<{slash}"
+
+            s = _PREFIX_TAG_RE.sub(_strip_unbound_prefix, s)
+        else:
+            s = _KNOWN_UNBOUND_PREFIX_RE.sub(r'<\1', s)
+
     return s
 
 
@@ -122,8 +142,9 @@ def extract_gstin(text: Optional[str]) -> Optional[str]:
 
 def extract_gstin_from_element(elem: Optional[ET.Element]) -> Optional[str]:
     """
-    Exhaustively searches an XML element (Ledger or Voucher) for GSTIN.
-    Checks priority tags, nested mailing/statutory lists, and all child text.
+    Searches an XML element (Ledger or Voucher header) for GSTIN.
+    Checks priority tags and nested mailing/statutory lists.
+    Avoids expensive recursive scans into inventory lines.
     """
     if elem is None:
         return None
@@ -156,16 +177,6 @@ def extract_gstin_from_element(elem: Optional[ET.Element]) -> Optional[str]:
                     g = extract_gstin(txt)
                     if g:
                         return g
-
-    # 3. Regex search all children with GST, REG, or TAX in tag name
-    for child in elem.iter():
-        tag = child.tag.upper().split("}")[-1]
-        if any(kw in tag for kw in ("GST", "REG", "TAX", "TIN", "PARTY", "BUYER")):
-            txt = clean_xml_text(child)
-            if txt:
-                g = extract_gstin(txt)
-                if g:
-                    return g
 
     return None
 
@@ -397,27 +408,58 @@ class TallyXmlBuilder:
     ) -> str:
         sv_company = _clean_sv_company(company_name)
 
-        filters = ["<FILTER>InvFilt</FILTER>"]
-        formulae = ['<SYSTEM TYPE="Formulae" NAME="InvFilt">$IsInvoice OR $IsCancelled</SYSTEM>']
+        filters = []
+        formulae = []
 
+        # CRITICAL TALLY PRIME PERFORMANCE OPTIMIZATION:
+        # Place AlterFilt FIRST so Tally's filter pipeline discards all historical vouchers
+        # via integer index comparison ($AlterID > X) before executing slower formula checks.
         if alter_id is not None and alter_id > 0:
             filters.append("<FILTER>AlterFilt</FILTER>")
             formulae.append(f'<SYSTEM TYPE="Formulae" NAME="AlterFilt">$AlterID &gt; {alter_id}</SYSTEM>')
-        else:
-            if from_date:
-                tdl_from = format_date_for_tdl(from_date)
-                filters.append("<FILTER>FromDateFilt</FILTER>")
-                formulae.append(f'<SYSTEM TYPE="Formulae" NAME="FromDateFilt">$Date &gt;= $$Date:\'{tdl_from}\'</SYSTEM>')
-            if to_date and to_date < date.today():
-                tdl_to = format_date_for_tdl(to_date)
-                filters.append("<FILTER>ToDateFilt</FILTER>")
-                formulae.append(f'<SYSTEM TYPE="Formulae" NAME="ToDateFilt">$Date &lt;= $$Date:\'{tdl_to}\'</SYSTEM>')
+
+        # Filter strictly for Sales invoices (or cancelled sales vouchers)
+        filters.append("<FILTER>InvFilt</FILTER>")
+        formulae.append('<SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>')
+
+        # Always apply date filters when provided (even when alter_id > 0) so
+        # edited historical vouchers do not leak into current-day bill sync.
+        if from_date:
+            tdl_from = format_date_for_tdl(from_date)
+            filters.append("<FILTER>FromDateFilt</FILTER>")
+            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="FromDateFilt">$Date &gt;= $$Date:\'{tdl_from}\'</SYSTEM>')
+        if to_date:
+            tdl_to = format_date_for_tdl(to_date)
+            filters.append("<FILTER>ToDateFilt</FILTER>")
+            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="ToDateFilt">$Date &lt;= $$Date:\'{tdl_to}\'</SYSTEM>')
 
         filter_tags_str = "\n            ".join(filters)
         formulae_tags_str = "\n          ".join(formulae)
-        sv_block = f"""<STATICVARIABLES>
-        {sv_company}
-      </STATICVARIABLES>""" if sv_company else ""
+        sv_parts = []
+        if sv_company:
+            sv_parts.append(sv_company)
+        if from_date:
+            sv_parts.append(f"<SVFROMDATE>{from_date.strftime('%Y%m%d')}</SVFROMDATE>")
+        if to_date:
+            sv_parts.append(f"<SVTODATE>{to_date.strftime('%Y%m%d')}</SVTODATE>")
+        sv_block = "<STATICVARIABLES>\n        " + "\n        ".join(sv_parts) + "\n      </STATICVARIABLES>" if sv_parts else ""
+
+        # Strictly non-financial inventory fields only.
+        # DO NOT fetch ALLINVENTORYENTRIES.* or INVENTORYENTRIES.* wildcards, which force Tally Prime
+        # to calculate internal rates, taxes, discounts, standard cost, ledger totals, etc., causing desktop lag.
+        fetch_fields = (
+            "VOUCHERNUMBER, VOUCHERTYPENAME, DATE, PARTYNAME, PARTYLEDGERNAME, ALTERID, MASTERID, GUID, "
+            "STATENAME, PLACEOFSUPPLY, NARRATION, ISCANCELLED, ISDELETED, "
+            "BASICBUYERNAME, BASICBUYERADDRESS.LIST, ADDRESS.LIST, PARTYGSTIN, LEDGERGSTIN, "
+            "ALLINVENTORYENTRIES.STOCKITEMNAME, ALLINVENTORYENTRIES.STOCKITEMID, ALLINVENTORYENTRIES.PARTNO, "
+            "ALLINVENTORYENTRIES.ACTUALQTY, ALLINVENTORYENTRIES.BILLEDQTY, ALLINVENTORYENTRIES.UNIT, "
+            "ALLINVENTORYENTRIES.PARENT, ALLINVENTORYENTRIES.STOCKGROUP, ALLINVENTORYENTRIES.GODOWNNAME, "
+            "ALLINVENTORYENTRIES.BATCHALLOCATIONS.LIST, ALLINVENTORYENTRIES.BATCHALLOCATIONS.*, "
+            "INVENTORYENTRIES.STOCKITEMNAME, INVENTORYENTRIES.STOCKITEMID, INVENTORYENTRIES.PARTNO, "
+            "INVENTORYENTRIES.ACTUALQTY, INVENTORYENTRIES.BILLEDQTY, INVENTORYENTRIES.UNIT, "
+            "INVENTORYENTRIES.PARENT, INVENTORYENTRIES.STOCKGROUP, INVENTORYENTRIES.GODOWNNAME, "
+            "INVENTORYENTRIES.BATCHALLOCATIONS.LIST, INVENTORYENTRIES.BATCHALLOCATIONS.*"
+        )
 
         return f"""<ENVELOPE>
   <HEADER>
@@ -431,9 +473,9 @@ class TallyXmlBuilder:
       {sv_block}
       <TDL>
         <TDLMESSAGE>
-          <COLLECTION NAME="SalesInvoiceCollection">
+          <COLLECTION NAME="SalesInvoiceCollection" ISINITIALIZE="Yes">
             <TYPE>Voucher</TYPE>
-            <FETCH>VOUCHERNUMBER, VOUCHERTYPENAME, DATE, PARTYLEDGERNAME, ALTERID, MASTERID, GUID, STATENAME, PLACEOFSUPPLY, NARRATION, ISCANCELLED, ISDELETED, BASICBUYERNAME, BASICBUYERADDRESS.LIST, ADDRESS.LIST, PARTYGSTIN, LEDGERGSTIN, ALLINVENTORYENTRIES.LIST, ALLINVENTORYENTRIES.*</FETCH>
+            <FETCH>{fetch_fields}</FETCH>
             {filter_tags_str}
           </COLLECTION>
           {formulae_tags_str}
@@ -672,9 +714,14 @@ class TallyXmlParser:
         for vch in root.iter("VOUCHER"):
             vch_type = clean_xml_text(vch.find("VOUCHERTYPENAME")) or vch.attrib.get("VCHTYPE", "")
 
-            # Exclude non-sales financial ledger entries (purchase, payment, receipt, contra, journal)
-            non_sales = ("purchase", "payment", "receipt", "contra", "journal", "memorandum", "reversing journal")
-            if vch_type and vch_type.lower() in non_sales:
+            # Exclude non-sales vouchers (purchase, payment, receipt, contra, journal, orders, notes, stock transfers)
+            vch_type_l = vch_type.lower().strip()
+            non_sales_tokens = (
+                "purchase", "payment", "receipt", "contra", "journal", "memorandum",
+                "credit note", "debit note", "sales order", "delivery note", "rejection",
+                "physical stock", "material", "quotation", "proforma", "attendance", "payroll",
+            )
+            if vch_type_l and any(tok in vch_type_l for tok in non_sales_tokens):
                 continue
 
             # Status flags
@@ -850,11 +897,12 @@ class TallyXmlParser:
             logger.warning(f"Failed to parse Stock Groups XML: {e}")
             return groups
 
-        for sg in root.iter():
-            tag_name = sg.tag.upper().split("}")[-1]
-            if tag_name not in ("STOCKGROUP", "GROUP"):
-                continue
+        nodes = list(root.iter("STOCKGROUP")) or list(root.iter("GROUP"))
+        if not nodes:
+            # Fallback for untyped or namespaced nodes
+            nodes = [sg for sg in root.iter() if sg.tag.upper().split("}")[-1] in ("STOCKGROUP", "GROUP")]
 
+        for sg in nodes:
             name = clean_xml_text(sg.find("NAME")) or sg.attrib.get("NAME")
             if not name or name.strip().lower() in ("primary", ""):
                 continue
@@ -887,11 +935,11 @@ class TallyXmlParser:
             logger.warning(f"Failed to parse Stock Items XML: {e}")
             return items
 
-        for si in root.iter():
-            tag_name = si.tag.upper().split("}")[-1]
-            if tag_name not in ("STOCKITEM", "ITEM"):
-                continue
+        si_nodes = list(root.iter("STOCKITEM")) or list(root.iter("ITEM"))
+        if not si_nodes:
+            si_nodes = [si for si in root.iter() if si.tag.upper().split("}")[-1] in ("STOCKITEM", "ITEM")]
 
+        for si in si_nodes:
             name = clean_xml_text(si.find("NAME")) or si.attrib.get("NAME")
             if not name or not name.strip():
                 continue
@@ -933,34 +981,39 @@ class TallyXmlParser:
             logger.warning(f"Failed to parse Stock Summary XML: {e}")
             return stock_map
 
-        current_name = None
-        for elem in root.iter():
-            tag = elem.tag.upper().split("}")[-1]
-            if tag == "STOCKITEM":
-                item_name = elem.attrib.get("NAME") or clean_xml_text(elem.find(".//NAME"))
-                if item_name and item_name.strip():
-                    norm_name = " ".join(item_name.split()).lower()
-                    bal_text = clean_xml_text(elem.find("CLOSINGBALANCE"))
-                    if bal_text:
-                        val, _ = parse_tally_quantity(bal_text)
-                        stock_map[norm_name] = max(0, int(round(val)))
-                    else:
-                        stock_map[norm_name] = 0
-            elif tag == "DSPACCNAME":
-                disp = elem.find("DSPDISPNAME")
-                if disp is not None and disp.text:
-                    current_name = " ".join(disp.text.split()).lower()
-            elif tag == "DSPSTKINFO" and current_name:
-                cl = elem.find(".//DSPCLQTY")
-                qty_str = cl.text.strip() if (cl is not None and cl.text) else ""
-                if qty_str:
-                    clean_qty = qty_str.replace(",", "").strip()
-                    m = re.search(r"([+-]?\d+(?:\.\d+)?)", clean_qty)
-                    qty = max(0, int(round(float(m.group(1))))) if m else 0
-                    stock_map[current_name] = qty
+        # Fast path: targeted iteration over STOCKITEM elements directly
+        stk_nodes = list(root.iter("STOCKITEM"))
+        for elem in stk_nodes:
+            item_name = elem.attrib.get("NAME") or clean_xml_text(elem.find("NAME"))
+            if item_name and item_name.strip():
+                norm_name = " ".join(item_name.split()).lower()
+                bal_text = clean_xml_text(elem.find("CLOSINGBALANCE"))
+                if bal_text:
+                    val, _ = parse_tally_quantity(bal_text)
+                    stock_map[norm_name] = max(0, int(round(val)))
                 else:
-                    stock_map[current_name] = 0
-                current_name = None
+                    stock_map[norm_name] = 0
+
+        # Also support alternate TDL export formats (e.g. DSPSTKINFO)
+        if not stock_map:
+            current_name = None
+            for elem in root.iter():
+                tag = elem.tag.upper().split("}")[-1]
+                if tag == "DSPACCNAME":
+                    disp = elem.find("DSPDISPNAME")
+                    if disp is not None and disp.text:
+                        current_name = " ".join(disp.text.split()).lower()
+                elif tag == "DSPSTKINFO" and current_name:
+                    cl = elem.find(".//DSPCLQTY")
+                    qty_str = cl.text.strip() if (cl is not None and cl.text) else ""
+                    if qty_str:
+                        clean_qty = qty_str.replace(",", "").strip()
+                        m = re.search(r"([+-]?\d+(?:\.\d+)?)", clean_qty)
+                        qty = max(0, int(round(float(m.group(1))))) if m else 0
+                        stock_map[current_name] = qty
+                    else:
+                        stock_map[current_name] = 0
+                    current_name = None
 
         return stock_map
 
@@ -982,11 +1035,11 @@ class TallyXmlParser:
             logger.warning(f"Failed to parse Ledgers XML: {e}")
             return ledgers
 
-        for node in root.iter():
-            tag_name = node.tag.upper().split("}")[-1]
-            if tag_name not in ("LEDGER",):
-                continue
+        ledger_nodes = list(root.iter("LEDGER"))
+        if not ledger_nodes:
+            ledger_nodes = [node for node in root.iter() if node.tag.upper().split("}")[-1] == "LEDGER"]
 
+        for node in ledger_nodes:
             name = clean_xml_text(node.find("NAME")) or node.attrib.get("NAME")
             if not name or not name.strip():
                 continue
@@ -1088,7 +1141,7 @@ class TallyHttpClient:
         host: str,
         port: int,
         tally_url: Optional[str] = None,
-        timeout: float = 4.0,
+        timeout: float = 2.0,
     ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """Tests if Tally is online and extracts list of open companies."""
         try:
@@ -1109,7 +1162,7 @@ class TallyHttpClient:
     async def probe_endpoints(
         cls,
         endpoints: List[Tuple[str, int, Optional[str]]],
-        timeout: float = 3.0,
+        timeout: float = 2.0,
     ) -> List[Tuple[str, int, Optional[str], bool, str, List[Dict[str, Any]]]]:
         """Probes multiple Tally endpoints concurrently and returns status + open companies for each."""
         async def _probe_one(ep: Tuple[str, int, Optional[str]]):
@@ -1258,7 +1311,17 @@ class TallySyncService:
             logger.error(f"[TallySync] Error saving tally_settings.json: {e}")
         return curr
 
+    # Precompiled regexes for dual-serial detection
+    _RE_AC_START = re.compile(r"^AC[\s\-_/(\[]", re.IGNORECASE)
+    _RE_AC_END = re.compile(r"[\s\-_/(\]]AC$", re.IGNORECASE)
+    _RE_AC_WORD = re.compile(r"\bAC\b", re.IGNORECASE)
+    _RE_GENERAL_PREFIX = re.compile(r"^(ASGA|ASGG|AOGA|AOGG|AUG|AOG|ASG)", re.IGNORECASE)
+    _RE_FM_SERIES = re.compile(r"^FM\s*(12|13|15|18)", re.IGNORECASE)
+    _RE_SAC_WORD = re.compile(r"\bSAC\b", re.IGNORECASE)
+    _RE_MODEL_PREFIX = re.compile(r"^(12K|18K|24K|CAI|CAS|CI|CO|INDUS|GXI|ALPHA|HYBRIDJET)", re.IGNORECASE)
+
     @staticmethod
+    @functools.lru_cache(maxsize=2048)
     def is_dual_serial_category(category_name: str) -> bool:
         """
         Determines if a category requires dual-serial tracking (Indoor Unit + Outdoor Unit).
@@ -1292,23 +1355,23 @@ class TallySyncService:
 
         # 2. AC FORMENTY / FOREMENTY AC: NOT formenty alone, only if AC is at beginning or at the end
         if any(f in cat for f in ("FORMENTY", "FOREMENTY", "FMTY", "FORMNTY")):
-            is_ac_at_beginning = bool(re.search(r"^AC[\s\-_/(\[]", cat) or cat.startswith("AC"))
-            is_ac_at_end = bool(re.search(r"[\s\-_/(\]]AC$", cat) or cat.endswith(" AC") or cat.endswith("-AC"))
+            is_ac_at_beginning = bool(TallySyncService._RE_AC_START.search(cat) or cat.startswith("AC"))
+            is_ac_at_end = bool(TallySyncService._RE_AC_END.search(cat) or cat.endswith(" AC") or cat.endswith("-AC"))
             if is_ac_at_beginning or is_ac_at_end:
                 return True
             # Formenty alone or non-AC formenty (e.g. LED FORMENTY) is NOT dual series
             return False
 
         # 3. Starting with AC (e.g. "AC INVERTER", "AC SPLIT", "AC (TALLY 2)", "AC-SPLIT")
-        if re.search(r"^AC[\s\-_/(\[]", cat) or cat == "AC":
+        if TallySyncService._RE_AC_START.search(cat) or cat == "AC":
             return True
 
         # 4. Ending in AC (e.g. "SPLIT AC", "INVERTER AC", "WINDOW AC", "VOLTAS AC")
-        if re.search(r"[\s\-_/(\]]AC$", cat) or cat.endswith(" AC") or cat == "AC":
+        if TallySyncService._RE_AC_END.search(cat) or cat.endswith(" AC") or cat == "AC":
             return True
 
         # 5. Standalone token AC anywhere in category name
-        if re.search(r"\bAC\b", cat):
+        if TallySyncService._RE_AC_WORD.search(cat):
             return True
 
         # 6. AIR CONDITION / AIR CONDITIONER / AIR CONDITIONING
@@ -1325,6 +1388,7 @@ class TallySyncService:
         return False
 
     @staticmethod
+    @functools.lru_cache(maxsize=2048)
     def is_dual_serial_model(item_name: str, cat_name: str = "") -> bool:
         """
         Identifies whether a billed product / inventory item model is dual-series
@@ -1362,28 +1426,28 @@ class TallySyncService:
         if "GENERAL" in name_u or "O-GENERAL" in name_u or "OGENERAL" in name_u:
             return True
         if any(f in name_u for f in ("FORMENTY", "FOREMENTY", "FMTY", "FORMNTY")):
-            is_ac_at_beginning = bool(re.search(r"^AC[\s\-_/(\[]", name_u) or name_u.startswith("AC"))
-            is_ac_at_end = bool(re.search(r"[\s\-_/(\]]AC$", name_u) or name_u.endswith(" AC") or name_u.endswith("-AC"))
+            is_ac_at_beginning = bool(TallySyncService._RE_AC_START.search(name_u) or name_u.startswith("AC"))
+            is_ac_at_end = bool(TallySyncService._RE_AC_END.search(name_u) or name_u.endswith(" AC") or name_u.endswith("-AC"))
             if is_ac_at_beginning or is_ac_at_end:
                 return True
             return False
-        if re.search(r"^AC[\s\-_/(\[]", name_u) or re.search(r"[\s\-_/(\]]AC$", name_u):
+        if TallySyncService._RE_AC_START.search(name_u) or TallySyncService._RE_AC_END.search(name_u):
             return True
         if any(t in name_u for t in ("AIR CONDITION", "AIR-CONDITION", "AIRCONDITION")):
             return True
-        if re.search(r"^(ASGA|ASGG|AOGA|AOGG|AUG|AOG|ASG)", name_u):
+        if TallySyncService._RE_GENERAL_PREFIX.search(name_u):
             return True
-        if re.search(r"^FM\s*(12|13|15|18)", name_u):
+        if TallySyncService._RE_FM_SERIES.search(name_u):
             return True
-        if re.search(r"\bSAC\b", name_u):
+        if TallySyncService._RE_SAC_WORD.search(name_u):
             return True
-        if re.search(r"^(12K|18K|24K|CAI|CAS|CI|CO|INDUS|GXI|ALPHA|HYBRIDJET)", name_u):
+        if TallySyncService._RE_MODEL_PREFIX.search(name_u):
             return True
         if "CARRIER" in name_u and any(k in name_u for k in ("AC", "INV", "TON", "INDUS", "GXI", "SPLIT", "ALPHA", "HYBRIDJET", "3*", "5*")):
             return True
         if any(k in name_u for k in ("INV AC", "INVERTER AC", "SPLIT AC", "SPLIT", "CASSETTE", "INDOOR", "OUTDOOR", "OUT DOOR", "IN DOOR", "IDU", "ODU")):
             return True
-        if re.search(r"\bAC\b", name_u) and any(t in name_u for t in ("TON", "TN", "INV", "STAR", "3*", "5*", "1.5", "1.0", "2.0")):
+        if TallySyncService._RE_AC_WORD.search(name_u) and any(t in name_u for t in ("TON", "TN", "INV", "STAR", "3*", "5*", "1.5", "1.0", "2.0")):
             return True
 
         return False
@@ -1761,7 +1825,22 @@ class TallySyncService:
                 if existing_vch.is_deleted:
                     # User / admin deleted this bill in GA STOCK; keep it deleted and never resurrect
                     continue
-                # Update existing record
+
+                # Cancellation status
+                if is_cancelled or is_deleted:
+                    # If cancelled in Tally, delete from DB immediately as requested
+                    await db.delete(existing_vch)
+                    cancelled += 1
+                    await cls.cancel_outward_batches_for_bill(db, v_data.get("voucher_number"))
+                    continue
+
+                if existing_vch.is_processed:
+                    # Already dispatched in GA STOCK; never overwrite items on an already-fulfilled bill
+                    if alter_id is not None and (existing_vch.alter_id is None or alter_id > existing_vch.alter_id):
+                        existing_vch.alter_id = alter_id
+                    continue
+
+                # Update existing pending record
                 existing_vch.voucher_number = v_data["voucher_number"]
                 existing_vch.voucher_date = v_date
                 existing_vch.party_name = v_data["party_name"]
@@ -1777,16 +1856,8 @@ class TallySyncService:
                 if master_id is not None:
                     existing_vch.master_id = master_id
 
-                # Cancellation status
-                if is_cancelled or is_deleted:
-                    # If cancelled in Tally, delete from DB immediately as requested
-                    await db.delete(existing_vch)
-                    cancelled += 1
-                    await cls.cancel_outward_batches_for_bill(db, v_data.get("voucher_number"))
-                    continue
-                else:
-                    existing_vch.is_cancelled = False
-                    existing_vch.is_deleted = False
+                existing_vch.is_cancelled = False
+                existing_vch.is_deleted = False
 
                 if v_data.get("notes"):
                     existing_vch.notes = v_data["notes"]
@@ -2013,21 +2084,6 @@ class TallySyncService:
             return 0
         if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
             return 0
-
-        tally_settings = cls.get_tally_settings()
-        if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
-            return {
-                "status": "STOPPED",
-                "message": "Reading is turned off for both Tally 1 and Tally 2 in Settings.",
-                "categories_created": 0,
-                "categories_updated": 0,
-                "products_created": 0,
-                "products_updated": 0,
-                "tally_stock_synced": 0,
-                "shops_created": 0,
-                "shops_updated": 0,
-                "gstins_cross_filled": 0,
-            }
 
         endpoints = cls.get_configured_endpoints(cfg)
 
@@ -2793,7 +2849,7 @@ class TallySyncService:
                     if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
                         continue
                     alter_key = f"{base_url}|{comp or ''}"
-                    if force_full or from_date is not None:
+                    if force_full or (from_date is not None and from_date < today):
                         alter_id = None
                     elif alter_key in cls._endpoint_alter_ids and cls._endpoint_alter_ids[alter_key] > 0:
                         alter_id = cls._endpoint_alter_ids[alter_key]
@@ -2813,13 +2869,8 @@ class TallySyncService:
                         else:
                             alter_id = None
 
-                    comp_start = None
-                    for c_info in ep_companies:
-                        if c_info.get("name") and c_info["name"].strip() == comp:
-                            comp_start = parse_tally_date(c_info.get("starting_from"))
-                            break
-
-                    eff_from_date = from_date or (None if alter_id else (comp_start or default_from_date))
+                    # Strictly scope normal sync to current day (today) or explicit requested date
+                    eff_from_date = from_date or default_from_date
 
                     req_xml = TallyXmlBuilder.build_sales_vouchers_request(
                         company_name=comp,
@@ -2835,7 +2886,6 @@ class TallySyncService:
                             cls._last_full_alter_poll_at[alter_key] = time.time()
                     except Exception as e:
                         cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
-                        cls._cached_probe_at = 0.0
                         if record_empty_history:
                             raise
                         logger.warning(f"[TallySync] Skipping {base_url} ({comp}) for {int(cls._ENDPOINT_ERROR_COOLDOWN_SEC)}s after error: {e}")
@@ -2858,6 +2908,15 @@ class TallySyncService:
                         parsed_vouchers = [
                             v for v in parsed_vouchers
                             if v.get("alter_id") is None or v["alter_id"] > alter_id
+                        ]
+                    if not force_full:
+                        parsed_vouchers = [
+                            v for v in parsed_vouchers
+                            if (v.get("is_cancelled") or v.get("is_deleted"))
+                            or (
+                                v.get("voucher_date") is not None
+                                and eff_from_date <= v["voucher_date"] <= eff_to_date
+                            )
                         ]
 
                     fetched_count += len(parsed_vouchers)

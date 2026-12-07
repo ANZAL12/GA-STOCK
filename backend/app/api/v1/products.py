@@ -75,11 +75,11 @@ async def list_products(
             t_term = f"%{token}%"
             query = query.where(
                 or_(
-                    func.lower(Product.name).like(t_term),
-                    func.lower(Product.brand).like(t_term),
-                    func.lower(Product.model).like(t_term),
-                    func.lower(Product.sku).like(t_term),
-                    func.lower(Category.name).like(t_term),
+                    Product.name.ilike(t_term),
+                    Product.brand.ilike(t_term),
+                    Product.model.ilike(t_term),
+                    Product.sku.ilike(t_term),
+                    Category.name.ilike(t_term),
                 )
             )
 
