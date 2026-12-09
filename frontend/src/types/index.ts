@@ -46,6 +46,7 @@ export interface Product {
   description?: string | null;
   opening_stock_qty: number;
   current_stock_qty: number;
+  dispatched_qty?: number;
   has_had_inward: boolean;
   is_active: boolean;
   out_of_stock_reminder: boolean;

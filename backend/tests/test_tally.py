@@ -633,6 +633,8 @@ async def test_tally_current_day_created_invoice_filtering():
     assert "<FILTER>FromDateFilt</FILTER>" in req_xml
     assert "<FILTER>ToDateFilt</FILTER>" in req_xml
     assert "$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)" in req_xml
+    assert "<FILTER>EInvFilt</FILTER>" in req_xml
+    assert "NOT $$IsEmpty:$IRN" in req_xml
 
     # 2. Parser skips Sales Order / Credit Note / Purchase
     mixed_xml = f"""<ENVELOPE>
@@ -670,6 +672,21 @@ async def test_tally_current_day_created_invoice_filtering():
       <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
       <VOUCHERNUMBER>INV/TDY/{run_id}</VOUCHERNUMBER>
       <PARTYNAME>Today Customer {run_id}</PARTYNAME>
+      <IRN>irn-hash-today-{run_id}</IRN>
+      <IRNACKNO>152626678589481</IRNACKNO>
+      <IRNCANCELLED>No</IRNCANCELLED>
+      <ISCANCELLED>No</ISCANCELLED>
+      <ISDELETED>No</ISDELETED>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+    <VOUCHER VCHTYPE="Sales" ACTION="Create">
+      <DATE>{today_yyyymmdd}</DATE>
+      <GUID>today-noeinv-guid-{run_id}</GUID>
+      <ALTERID>90003</ALTERID>
+      <MASTERID>80003</MASTERID>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>INV/NOEINV/{run_id}</VOUCHERNUMBER>
+      <PARTYNAME>Non EInv Customer {run_id}</PARTYNAME>
       <ISCANCELLED>No</ISCANCELLED>
       <ISDELETED>No</ISDELETED>
       <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
@@ -682,6 +699,7 @@ async def test_tally_current_day_created_invoice_filtering():
       <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
       <VOUCHERNUMBER>INV/YEST/{run_id}</VOUCHERNUMBER>
       <PARTYNAME>Yesterday Customer {run_id}</PARTYNAME>
+      <IRN>irn-hash-yest-{run_id}</IRN>
       <ISCANCELLED>No</ISCANCELLED>
       <ISDELETED>No</ISDELETED>
       <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
@@ -704,15 +722,16 @@ async def test_tally_current_day_created_invoice_filtering():
         try:
             with patch.object(TallyHttpClient, "probe_endpoints", AsyncMock(return_value=fake_probes)), \
                  patch.object(TallyHttpClient, "post_xml", AsyncMock(side_effect=fake_post_xml)), \
+                 patch.object(TallySyncService, "_save_alter_cache"), \
                  patch.object(TallySyncService, "get_tally_settings", return_value={"auto_sync": True, "enable_tally_1": True, "enable_tally_2": True}):
                 history = await TallySyncService.perform_sync(session, company_name=f"TestComp-{run_id}")
                 assert history is not None
                 assert history.status == "SUCCESS"
-                # Only today's invoice is created; yesterday's altered invoice is excluded
+                # Only today's e-invoiced bill is created; yesterday's bill and non-e-invoiced bill are excluded
                 assert history.vouchers_created == 1
                 assert f"<SVFROMDATE>{today_yyyymmdd}</SVFROMDATE>" in captured_requests[0]
-                # Even though yesterday voucher was dropped, max AlterID still advanced past 90002
-                assert TallySyncService._endpoint_alter_ids.get(f"http://127.0.0.1:9000|TestComp-{run_id}") == 90002
+                # Even though non-e-invoiced/yesterday vouchers were dropped, max AlterID still advanced past 90003
+                assert TallySyncService._endpoint_alter_ids.get(f"http://127.0.0.1:9000|TestComp-{run_id}") == 90003
 
             # 4. Also insert an old-dated voucher whose created_at is today, and verify API strict date filter
             old_vch = TallySalesVoucher(
@@ -743,9 +762,106 @@ async def test_tally_current_day_created_invoice_filtering():
                 assert f"INV/TDY/{run_id}" in returned_nums
                 assert f"INV/OLD/{run_id}" not in returned_nums
                 assert f"INV/YEST/{run_id}" not in returned_nums
+
+                # When include_synced_in_range=true, newly fetched vouchers (created_at=today) ARE included
+                v_inc_res = await client.get(
+                    f"/api/v1/tally/sales-vouchers?q={run_id}&from_date={iso_today}&to_date={iso_today}&include_synced_in_range=true&include_mock=true",
+                    headers=headers,
+                )
+                assert v_inc_res.status_code == 200
+                inc_nums = [v["voucher_number"] for v in v_inc_res.json()]
+                assert f"INV/TDY/{run_id}" in inc_nums
+                assert f"INV/OLD/{run_id}" in inc_nums
+
+            # 5. With an existing AlterID baseline (>0), incremental sync without explicit dates fetches
+            # newly created bills regardless of Tally company voucher_date (e.g., 2023-24 company period)
+            old_period_date = date(2026, 4, 1)
+            old_period_yyyymmdd = old_period_date.strftime("%Y%m%d")
+            inc_xml = f"""<ENVELOPE>
+  <BODY><DATA><COLLECTION>
+    <VOUCHER VCHTYPE="Sales" ACTION="Create">
+      <DATE>{old_period_yyyymmdd}</DATE>
+      <GUID>inc-olddate-guid-{run_id}</GUID>
+      <ALTERID>90005</ALTERID>
+      <MASTERID>80005</MASTERID>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>RK-24-{run_id}</VOUCHERNUMBER>
+      <PARTYNAME>Older Period Customer {run_id}</PARTYNAME>
+      <IRN>irn-hash-oldperiod-{run_id}</IRN>
+      <ISCANCELLED>No</ISCANCELLED>
+      <ISDELETED>No</ISDELETED>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+    <VOUCHER VCHTYPE="Sales" ACTION="Create">
+      <DATE>{old_period_yyyymmdd}</DATE>
+      <GUID>inc-cancelled-irn-guid-{run_id}</GUID>
+      <ALTERID>90006</ALTERID>
+      <MASTERID>80006</MASTERID>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>RK-CANC-IRN-{run_id}</VOUCHERNUMBER>
+      <PARTYNAME>Cancelled IRN Customer {run_id}</PARTYNAME>
+      <IRN>irn-cancelled-{run_id}</IRN>
+      <IRNCANCELLED>Yes</IRNCANCELLED>
+      <ISCANCELLED>No</ISCANCELLED>
+      <ISDELETED>No</ISDELETED>
+      <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Samsung 43 Crystal UHD 4K TV</STOCKITEMNAME><ACTUALQTY>1 NOS</ACTUALQTY></ALLINVENTORYENTRIES.LIST>
+    </VOUCHER>
+  </COLLECTION></DATA></BODY>
+</ENVELOPE>"""
+            captured_inc_reqs = []
+
+            async def fake_post_inc(host, port, xml_payload, tally_url=None, timeout=10.0):
+                captured_inc_reqs.append(xml_payload)
+                return inc_xml
+
+            with patch.object(TallyHttpClient, "probe_endpoints", AsyncMock(return_value=fake_probes)), \
+                 patch.object(TallyHttpClient, "post_xml", AsyncMock(side_effect=fake_post_inc)), \
+                 patch.object(TallySyncService, "_save_alter_cache"), \
+                 patch.object(TallySyncService, "get_tally_settings", return_value={"auto_sync": True, "enable_tally_1": True, "enable_tally_2": True}):
+                inc_hist = await TallySyncService.perform_sync(session, company_name=f"TestComp-{run_id}")
+                assert inc_hist is not None
+                assert inc_hist.vouchers_created == 1
+                assert "$AlterID &gt; 90003" in captured_inc_reqs[0]
+                assert "<SVFROMDATE>" not in captured_inc_reqs[0]
+
+            # 6. Swipe-deleted bills stay permanently ignored even on resync or sibling-host GUID
+            del_target = (await session.execute(
+                select(TallySalesVoucher).where(TallySalesVoucher.guid == f"inc-olddate-guid-{run_id}")
+            )).scalar_one()
+            del_target.is_deleted = True
+            del_target.is_cancelled = True
+            await session.commit()
+
+            c_new, c_upd, _ = await TallySyncService.process_vouchers(
+                session,
+                [
+                    {
+                        "guid": f"inc-olddate-guid-{run_id}",
+                        "alter_id": 90010,
+                        "voucher_number": f"RK-24-{run_id}",
+                        "voucher_date": old_period_date,
+                        "party_name": f"Older Period Customer {run_id}",
+                        "has_einvoice": True,
+                        "items": [{"item_name": "Samsung 43 Crystal UHD 4K TV", "quantity": 1.0}],
+                    },
+                    {
+                        "guid": f"sibling-guid-{run_id}",
+                        "alter_id": 90011,
+                        "voucher_number": f"RK-24-{run_id}",
+                        "voucher_date": old_period_date,
+                        "party_name": f"Older Period Customer {run_id}",
+                        "has_einvoice": True,
+                        "items": [{"item_name": "Samsung 43 Crystal UHD 4K TV", "quantity": 1.0}],
+                    },
+                ],
+                company_name=f"TestComp-{run_id}",
+            )
+            assert c_new == 0 and c_upd == 0
         finally:
             TallySyncService._endpoint_alter_ids.clear()
             TallySyncService._endpoint_alter_ids.update(old_cache)
+            TallySyncService._startup_today_reconciled_keys.clear()
+            TallySyncService._verified_alter_keys.clear()
             await session.execute(
                 delete(TallyVoucherItem).where(
                     TallyVoucherItem.voucher_id.in_(

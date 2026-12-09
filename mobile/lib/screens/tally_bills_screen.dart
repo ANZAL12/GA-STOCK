@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../services/api_service.dart';
+import '../services/background_sync_service.dart';
 import '../services/offline_manager.dart';
 import '../services/sound_service.dart';
 import '../services/websocket_service.dart';
@@ -26,6 +27,8 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
   bool _loading = true;
   bool _syncing = false;
+  bool _billAlertsEnabled = true;
+  bool _osNotifEnabled = true;
   String? _errorMessage;
 
   DateTime get _effectiveFromDate {
@@ -35,16 +38,13 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   }
 
   bool _isTodayVoucher(TallySalesVoucher v) {
-    final raw = v.voucherDate.trim();
-    if (raw.isEmpty) return true;
-    final today = _effectiveFromDate;
-    final todayStr = '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
-    return raw.length >= 10 && raw.substring(0, 10) == todayStr;
+    return v.isForTodayOrSyncedToday(_effectiveFromDate);
   }
 
   TallyStatus? _tallyStatus;
   List<TallySalesVoucher> _vouchers = [];
   StreamSubscription? _wsSubscription;
+  StreamSubscription? _bgSyncSubscription;
   VoidCallback? _newBillSub;
   String? _openingVoucherId;
 
@@ -53,6 +53,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     super.initState();
     _api.tallyBillProcessedNotifier.addListener(_onBillProcessed);
     _initLiveUpdates();
+    _loadAlertStatus();
     // 0ms instant display from RAM or persistent disk cache
     final initialSource = (_api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty)
         ? _api.cachedTallyVouchers!
@@ -83,8 +84,8 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         try {
           final vch = TallySalesVoucher.fromJson(data);
 
-          // Strictly ignore dispatched, cancelled, deleted, or non-current-day bills
-          if (vch.isProcessed || vch.isCancelled || vch.isDeleted || !_isTodayVoucher(vch)) {
+          // Strictly ignore dispatched, cancelled, deleted, or older-synced bills
+          if (vch.isProcessed || vch.isCancelled || vch.isDeleted || (vch.createdAt != null && !_isTodayVoucher(vch))) {
             setState(() {
               _vouchers.removeWhere((v) =>
                   v.id == vch.id ||
@@ -107,9 +108,12 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
             });
             HapticFeedback.mediumImpact();
             SoundService().playScannerBeep();
+            final ledgerName = (vch.partyLedgerName != null && vch.partyLedgerName!.trim().isNotEmpty)
+                ? vch.partyLedgerName!.trim()
+                : vch.partyName;
             TopToast.show(
               context,
-              message: '⚡ New Tally Bill: ${vch.voucherNumber} (${vch.partyName})',
+              message: 'New Bill: $ledgerName (${vch.voucherNumber})',
               backgroundColor: const Color(0xFF0284C7),
             );
           }
@@ -153,6 +157,23 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
       }
     };
     _api.latestTallyBillNotifier.addListener(_newBillSub!);
+
+    _bgSyncSubscription = BackgroundSyncService().stream.listen((_) {
+      if (!mounted) return;
+      final fresh = OfflineManager().tallyVouchers
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
+          .toList();
+      final query = _searchController.text.trim().toLowerCase();
+      final filtered = query.isEmpty
+          ? fresh
+          : fresh.where((v) =>
+              v.voucherNumber.toLowerCase().contains(query) ||
+              v.partyName.toLowerCase().contains(query)).toList();
+      setState(() {
+        _vouchers = filtered;
+        _loading = false;
+      });
+    });
   }
 
   void _onBillProcessed() {
@@ -176,6 +197,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
       _api.latestTallyBillNotifier.removeListener(_newBillSub!);
     }
     _wsSubscription?.cancel();
+    _bgSyncSubscription?.cancel();
     _searchController.dispose();
     _debounceTimer?.cancel();
     super.dispose();
@@ -251,7 +273,11 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
     try {
       final today = _effectiveFromDate;
-      final res = await _api.triggerTallySync(forceFull: forceFull, fromDate: today, toDate: today);
+      final res = await _api.triggerTallySync(
+        forceFull: forceFull,
+        fromDate: forceFull ? today : null,
+        toDate: forceFull ? today : null,
+      );
       if (!mounted) return;
       final msg = res['message'] ?? 'Tally synchronization completed!';
       TopToast.show(context, message: msg, backgroundColor: const Color(0xFF059669));
@@ -263,6 +289,137 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     } finally {
       if (mounted) setState(() => _syncing = false);
     }
+  }
+
+  Future<void> _loadAlertStatus() async {
+    final bg = BackgroundSyncService();
+    final enabled = await bg.getBillAlertsEnabled();
+    final osAllowed = await bg.areNotificationsEnabled();
+    if (!mounted) return;
+    setState(() {
+      _billAlertsEnabled = enabled;
+      _osNotifEnabled = osAllowed;
+    });
+  }
+
+  Future<void> _showAlertSettingsDialog() async {
+    final bg = BackgroundSyncService();
+    bool alertsOn = await bg.getBillAlertsEnabled();
+    bool osAllowed = await bg.areNotificationsEnabled();
+    bool batteryOk = await bg.isIgnoringBatteryOptimizations();
+    if (!mounted) return;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.notifications_active_rounded, color: Color(0xFF3C3489)),
+              SizedBox(width: 8),
+              Text('Bill Notification Alerts', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Allow Bill Alerts', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                subtitle: const Text(
+                  'Play sound & show pop-up notification when a new Tally bill arrives in background',
+                  style: TextStyle(fontSize: 12),
+                ),
+                value: alertsOn,
+                onChanged: (val) async {
+                  await bg.setBillAlertsEnabled(val);
+                  final nowOs = await bg.areNotificationsEnabled();
+                  setDlgState(() {
+                    alertsOn = val;
+                    osAllowed = nowOs;
+                  });
+                  if (mounted) {
+                    setState(() {
+                      _billAlertsEnabled = val;
+                      _osNotifEnabled = nowOs;
+                    });
+                  }
+                },
+              ),
+              const Divider(height: 16),
+              Row(
+                children: [
+                  Icon(
+                    osAllowed ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+                    size: 18,
+                    color: osAllowed ? const Color(0xFF059669) : const Color(0xFFD97706),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      osAllowed ? 'Android notifications allowed' : 'Android notifications blocked in System Settings',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+              if (!osAllowed) ...[
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.settings_outlined, size: 16),
+                    label: const Text('Allow in Android Settings'),
+                    onPressed: () async {
+                      await bg.openNotificationSettings();
+                    },
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Icon(
+                    batteryOk ? Icons.battery_charging_full_rounded : Icons.battery_alert_rounded,
+                    size: 18,
+                    color: batteryOk ? const Color(0xFF059669) : const Color(0xFFD97706),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      batteryOk ? 'Unrestricted background battery enabled' : 'Battery optimization may delay background alerts',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+              if (!batteryOk) ...[
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.bolt_rounded, size: 16),
+                    label: const Text('Allow Unrestricted Battery'),
+                    onPressed: () async {
+                      await bg.requestIgnoreBatteryOptimizations();
+                    },
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await _loadAlertStatus();
   }
 
   void _onSearchChanged(String val) {
@@ -348,14 +505,24 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
             ),
             if (_tallyStatus != null)
               Text(
-                _tallyStatus!.activeCompany != null
-                    ? 'Company: ${_tallyStatus!.activeCompany}'
-                    : 'Port ${_tallyStatus!.port} • ${_tallyStatus!.isConnected ? "Connected" : "Offline"}',
+                _tallyStatus!.isConnected ? 'Tally Connected' : 'Tally Offline',
                 style: const TextStyle(fontSize: 11, color: Color(0xFFC7D2FE)),
               ),
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Bill Alert Settings',
+            icon: Icon(
+              (_billAlertsEnabled && _osNotifEnabled)
+                  ? Icons.notifications_active_rounded
+                  : Icons.notifications_off_outlined,
+              color: (_billAlertsEnabled && _osNotifEnabled)
+                  ? Colors.white
+                  : const Color(0xFFFCD34D),
+            ),
+            onPressed: _showAlertSettingsDialog,
+          ),
           IconButton(
             tooltip: 'Sync from Tally',
             icon: _syncing
@@ -724,7 +891,7 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
                             deleteError = null;
                           });
                           try {
-                            await _api.deleteTallyVoucher(v.id);
+                            await _api.deleteTallyVoucher(v.id, billNumber: v.voucherNumber);
                             if (dialogCtx.mounted) {
                               Navigator.pop(dialogCtx, true);
                             }

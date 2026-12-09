@@ -403,10 +403,44 @@ class OfflineQueueService {
     return raw.map((str) => QueuedBatch.fromJson(jsonDecode(str))).toList();
   }
 
+  static String _formatLocalYmd(DateTime dt) {
+    final local = dt.toLocal();
+    final m = local.month.toString().padLeft(2, '0');
+    final d = local.day.toString().padLeft(2, '0');
+    return '${local.year}-$m-$d';
+  }
+
+  static DateTime _resolveBatchTimestamp(QueuedBatch batch) {
+    final raw = batch.payload['created_at']?.toString().trim();
+    if (raw != null && raw.isNotEmpty) {
+      final parsed = DateTime.tryParse(raw);
+      if (parsed != null) return parsed;
+    }
+    return batch.createdAt;
+  }
+
+  static String _resolveBatchDate(QueuedBatch batch, DateTime fallbackTs) {
+    final raw = batch.payload['transaction_date']?.toString().trim();
+    if (raw != null && raw.isNotEmpty) return raw;
+    return _formatLocalYmd(fallbackTs);
+  }
+
   Future<void> enqueue(QueuedBatch batch) async {
+    final payloadCopy = Map<String, dynamic>.from(batch.payload);
+    final effectiveTs = _resolveBatchTimestamp(batch);
+    payloadCopy['created_at'] ??= effectiveTs.toUtc().toIso8601String();
+    payloadCopy['transaction_date'] ??= _formatLocalYmd(effectiveTs);
+    final stampedBatch = QueuedBatch(
+      id: batch.id,
+      type: batch.type,
+      createdAt: effectiveTs,
+      payload: payloadCopy,
+      description: batch.description,
+    );
+
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getStringList(_storageKey) ?? [];
-    raw.add(jsonEncode(batch.toJson()));
+    raw.add(jsonEncode(stampedBatch.toJson()));
     await prefs.setStringList(_storageKey, raw);
   }
 
@@ -1012,15 +1046,22 @@ class OfflineQueueService {
 
   Future<Map<String, dynamic>> syncAll() async {
     // 1. First sync any pending offline-created categories, models, and shops
+    bool mastersSynced = false;
     try {
-      await syncPendingModelsAndCategories();
-      await syncPendingShops();
+      final catProdMap = await syncPendingModelsAndCategories();
+      final shopMap = await syncPendingShops();
+      mastersSynced = catProdMap.isNotEmpty || shopMap.isNotEmpty;
     } catch (e) {
       debugPrint('[OfflineQueueService] syncPendingModelsAndCategories / syncPendingShops error: $e');
     }
 
     final list = await getQueue();
     if (list.isEmpty) {
+      if (mastersSynced) {
+        try {
+          OfflineManager().syncFromBackend(silent: true);
+        } catch (_) {}
+      }
       return {'total': 0, 'synced': 0, 'failed': 0, 'errors': []};
     }
 
@@ -1031,6 +1072,8 @@ class OfflineQueueService {
 
     for (final item in list) {
       try {
+        final effectiveTs = _resolveBatchTimestamp(item);
+        final effectiveDate = _resolveBatchDate(item, effectiveTs);
         if (item.type == QueueType.inward) {
           if (item.payload.containsKey('items') && item.payload['items'] != null) {
             await api.submitInwardMultiBatch(
@@ -1040,6 +1083,8 @@ class OfflineQueueService {
               invoiceReference: item.payload['invoice_reference'],
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
+              transactionDate: effectiveDate,
+              createdAt: effectiveTs,
             );
           } else {
             await api.submitInwardBatch(
@@ -1051,6 +1096,8 @@ class OfflineQueueService {
               inwardType: item.payload['inward_type'] ?? 'stock_in',
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
+              transactionDate: effectiveDate,
+              createdAt: effectiveTs,
             );
           }
         } else {
@@ -1065,6 +1112,8 @@ class OfflineQueueService {
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
               tallyVoucherId: item.payload['tally_voucher_id']?.toString(),
+              transactionDate: effectiveDate,
+              createdAt: effectiveTs,
             );
           } else {
             await api.submitOutwardBatch(
@@ -1079,6 +1128,8 @@ class OfflineQueueService {
               remarks: item.payload['remarks'],
               clientRequestId: item.payload['client_request_id']?.toString() ?? item.id,
               tallyVoucherId: item.payload['tally_voucher_id']?.toString(),
+              transactionDate: effectiveDate,
+              createdAt: effectiveTs,
             );
           }
           if (item.payload['tally_voucher_id'] != null) {
@@ -1103,10 +1154,12 @@ class OfflineQueueService {
       }
     }
 
-    // Refresh local cache snapshot silently after sync completes
-    try {
-      OfflineManager().syncFromBackend(silent: true);
-    } catch (_) {}
+    // Refresh local cache snapshot silently only when something actually synced
+    if (synced > 0 || mastersSynced) {
+      try {
+        OfflineManager().syncFromBackend(silent: true);
+      } catch (_) {}
+    }
 
     return {
       'total': list.length,

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Annotated, Optional
 import uuid
 
@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_device_optional, get_current_user
+from app.core.timestamps import resolve_offline_timestamps
 from app.core.websocket_manager import ws_manager
 from app.database import get_db
 from app.models.audit import AuditLog
@@ -531,16 +532,22 @@ async def create_inward_batch(
                         detail=f"Serial '{s}' is already registered as Damaged.",
                     )
 
+    resolved_ts, effective_tx_date = resolve_offline_timestamps(
+        req.created_at, req.transaction_date, req.model_fields_set
+    )
+    ts_kwargs = {"created_at": resolved_ts} if resolved_ts else {}
+
     # 6. Create InwardBatch
     batch = InwardBatch(
         product_id=product.id,
         inward_type=inward_type,
         invoice_reference=req.invoice_reference.strip() if req.invoice_reference else None,
-        transaction_date=req.transaction_date,
+        transaction_date=effective_tx_date,
         received_by_user_id=current_user.id,
         device_id=device_id,
         quantity=len(raw_serials),
         remarks=req.remarks.strip() if req.remarks else None,
+        **ts_kwargs,
     )
     db.add(batch)
     await db.flush()
@@ -568,6 +575,8 @@ async def create_inward_batch(
                 sn_record.last_shop_id = None
             if u_type:
                 sn_record.unit_type = u_type
+            if resolved_ts:
+                sn_record.updated_at = resolved_ts
         else:
             # Create new serial record
             from_st = None
@@ -577,6 +586,7 @@ async def create_inward_batch(
                 status=target_status,
                 last_shop_id=None,
                 unit_type=u_type,
+                **ts_kwargs,
             )
             db.add(sn_record)
             await db.flush()
@@ -584,6 +594,7 @@ async def create_inward_batch(
         line = InwardLine(
             batch_id=batch.id,
             serial_number_id=sn_record.id,
+            **ts_kwargs,
         )
         db.add(line)
 
@@ -597,6 +608,7 @@ async def create_inward_batch(
             user_id=current_user.id,
             device_id=device_id,
             remarks=f"Inward [{inward_type}]: {req.remarks or ''}".strip(),
+            **ts_kwargs,
         )
         db.add(history)
         created_serials.append(sn_text)
@@ -629,6 +641,7 @@ async def create_inward_batch(
             "invoice_reference": batch.invoice_reference,
             "serials_sample": raw_serials[:5],
         },
+        **ts_kwargs,
     )
     db.add(audit)
 
@@ -882,6 +895,11 @@ async def create_inward_multi_batch(
     created_batch_responses: list[InwardBatchResponse] = []
     total_units_inwarded = 0
 
+    resolved_ts, effective_tx_date = resolve_offline_timestamps(
+        req.created_at, req.transaction_date, req.model_fields_set
+    )
+    ts_kwargs = {"created_at": resolved_ts} if resolved_ts else {}
+
     for pid, inward_tp, batch_serials, unit_map in cleaned_items_per_product:
         product = products_map[pid]
         cat = categories_map.get(product.category_id)
@@ -890,11 +908,12 @@ async def create_inward_multi_batch(
             product_id=product.id,
             inward_type=inward_tp,
             invoice_reference=req.invoice_reference.strip() if req.invoice_reference else None,
-            transaction_date=req.transaction_date,
+            transaction_date=effective_tx_date,
             received_by_user_id=current_user.id,
             device_id=device_id,
             quantity=len(batch_serials),
             remarks=req.remarks.strip() if req.remarks else None,
+            **ts_kwargs,
         )
         db.add(batch)
         await db.flush()
@@ -918,6 +937,8 @@ async def create_inward_multi_batch(
                     sn_record.last_shop_id = None
                 if u_type:
                     sn_record.unit_type = u_type
+                if resolved_ts:
+                    sn_record.updated_at = resolved_ts
             else:
                 from_st = None
                 sn_record = SerialNumber(
@@ -926,6 +947,7 @@ async def create_inward_multi_batch(
                     status=target_status,
                     last_shop_id=None,
                     unit_type=u_type,
+                    **ts_kwargs,
                 )
                 db.add(sn_record)
                 await db.flush()
@@ -933,6 +955,7 @@ async def create_inward_multi_batch(
             line = InwardLine(
                 batch_id=batch.id,
                 serial_number_id=sn_record.id,
+                **ts_kwargs,
             )
             db.add(line)
 
@@ -946,6 +969,7 @@ async def create_inward_multi_batch(
                 user_id=current_user.id,
                 device_id=device_id,
                 remarks=f"Inward [{inward_tp}]: {req.remarks or ''}".strip(),
+                **ts_kwargs,
             )
             db.add(history)
             created_serials.append(sn_text)
@@ -992,6 +1016,7 @@ async def create_inward_multi_batch(
             "total_batches": len(created_batches),
             "invoice_reference": req.invoice_reference,
         },
+        **ts_kwargs,
     )
     db.add(audit)
 

@@ -246,15 +246,23 @@ export const StockPage: React.FC = () => {
       // Remove from serials list
       setProductSerials((prev) => prev.filter((s) => s.id !== item.id));
 
-      // Update current stock in product card and modal
-      setSelectedProductForSerials((prev) =>
-        prev ? { ...prev, current_stock_qty: res.current_stock_qty } : null
-      );
-      setProducts((prev) =>
-        prev.map((p) =>
-          p.id === selectedProductForSerials.id ? { ...p, current_stock_qty: res.current_stock_qty } : p
-        )
-      );
+      // Refresh product to sync current_stock_qty and dispatched_qty in modal and card
+      try {
+        const refreshed = await apiRequest<Product>(`/products/${selectedProductForSerials.id}`);
+        setSelectedProductForSerials(refreshed);
+        setProducts((prev) =>
+          prev.map((p) => (p.id === refreshed.id ? refreshed : p))
+        );
+      } catch {
+        setSelectedProductForSerials((prev) =>
+          prev ? { ...prev, current_stock_qty: res.current_stock_qty } : null
+        );
+        setProducts((prev) =>
+          prev.map((p) =>
+            p.id === selectedProductForSerials.id ? { ...p, current_stock_qty: res.current_stock_qty } : p
+          )
+        );
+      }
 
       setSerialActionMsg({ type: "success", text: `Serial "${item.serial_number}" deleted successfully.` });
       setTimeout(() => setSerialActionMsg(null), 4000);
@@ -1049,8 +1057,8 @@ export const StockPage: React.FC = () => {
             </div>
 
             {/* Bottom count & Actions */}
-            <div className="border-t border-slate-100 pt-3 flex items-center justify-between">
-              <div className="flex items-center gap-3">
+            <div className="border-t border-slate-100 pt-3 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-3 flex-wrap">
                 <div>
                   <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block">
                     Physical Stock
@@ -1077,11 +1085,23 @@ export const StockPage: React.FC = () => {
                     )}
                   </span>
                 </div>
+
+                <div className="h-6 w-px bg-slate-200" />
+
+                <div title="Total dispatched units (both matched and recorded-only; halved for dual-serial AC)">
+                  <span className="text-[10px] font-semibold text-emerald-600 uppercase tracking-wider block flex items-center gap-1">
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    Dispatched
+                  </span>
+                  <span className="text-base font-bold text-emerald-700">
+                    {Math.max(0, p.dispatched_qty ?? 0)} <span className="text-[10px] font-normal text-emerald-600/80">{p.unit}s</span>
+                  </span>
+                </div>
               </div>
 
               <div className="flex items-center gap-1">
                 <span className="text-[11px] text-slate-400 group-hover:text-indigo-600 font-medium px-2 py-1 rounded-lg bg-slate-50 group-hover:bg-indigo-50/60 transition-colors mr-1">
-                  Click to inspect serials
+                  Inspect serials
                 </span>
                 {isAdmin && (
                   <>
@@ -1659,6 +1679,9 @@ export const StockPage: React.FC = () => {
                   )}
                   <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-white/10 text-white">
                     Physical Stock: {selectedProductForSerials.current_stock_qty} {selectedProductForSerials.unit}s
+                  </span>
+                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 border border-emerald-400/40">
+                    Dispatched: {Math.max(0, selectedProductForSerials.dispatched_qty ?? 0)} {selectedProductForSerials.unit}s
                   </span>
                   {selectedProductForSerials.tally_stock_qty !== undefined && selectedProductForSerials.tally_stock_qty !== null && (
                     <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">

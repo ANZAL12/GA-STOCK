@@ -32,6 +32,43 @@ from app.schemas.product import (
 router = APIRouter(prefix="/products", tags=["products"])
 
 
+async def _get_dispatched_counts_map(
+    db: AsyncSession, product_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, int]:
+    """Return raw active OutwardLine counts (matched + recorded-only) per product."""
+    if not product_ids:
+        return {}
+    stmt = (
+        select(OutwardLine.product_id, func.count(OutwardLine.id))
+        .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
+        .where(
+            OutwardLine.product_id.in_(product_ids),
+            OutwardLine.is_cancelled == False,
+            OutwardBatch.is_cancelled == False,
+        )
+        .group_by(OutwardLine.product_id)
+    )
+    result = await db.execute(stmt)
+    return {pid: int(cnt or 0) for pid, cnt in result.all()}
+
+
+def _build_product_response(
+    product: Product,
+    category_name: Optional[str],
+    has_dual_serial: bool,
+    raw_dispatched_count: int,
+) -> ProductResponse:
+    """Build a ProductResponse with normalized stock and dispatched unit counts."""
+    resp = ProductResponse.model_validate(product)
+    resp.current_stock_qty = max(0, product.current_stock_qty)
+    resp.category_name = category_name
+    resp.has_dual_serial = has_dual_serial
+    resp.dispatched_qty = (
+        raw_dispatched_count // 2 if has_dual_serial else raw_dispatched_count
+    )
+    return resp
+
+
 @router.get("", response_model=list[ProductResponse])
 async def list_products(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -86,15 +123,11 @@ async def list_products(
     result = await db.execute(query)
     rows = result.all()
 
-    responses = []
-    for prod, cat_name, has_dual in rows:
-        resp = ProductResponse.model_validate(prod)
-        resp.current_stock_qty = max(0, prod.current_stock_qty)
-        resp.category_name = cat_name
-        resp.has_dual_serial = has_dual
-        responses.append(resp)
-
-    return responses
+    dispatched_map = await _get_dispatched_counts_map(db, [prod.id for prod, _, _ in rows])
+    return [
+        _build_product_response(prod, cat_name, bool(has_dual), dispatched_map.get(prod.id, 0))
+        for prod, cat_name, has_dual in rows
+    ]
 
 
 @router.get("/brands", response_model=list[str])
@@ -147,11 +180,10 @@ async def get_product(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
 
     prod, cat_name, has_dual = row
-    resp = ProductResponse.model_validate(prod)
-    resp.current_stock_qty = max(0, prod.current_stock_qty)
-    resp.category_name = cat_name
-    resp.has_dual_serial = has_dual
-    return resp
+    dispatched_map = await _get_dispatched_counts_map(db, [prod.id])
+    return _build_product_response(
+        prod, cat_name, bool(has_dual), dispatched_map.get(prod.id, 0)
+    )
 
 
 @router.post("", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
@@ -428,9 +460,13 @@ async def update_product(
     cat_res = await db.execute(select(Category).where(Category.id == product.category_id))
     cat = cat_res.scalar_one_or_none()
 
-    resp = ProductResponse.model_validate(product)
-    resp.category_name = cat.name if cat else None
-    resp.has_dual_serial = cat.has_dual_serial if cat else False
+    dispatched_map = await _get_dispatched_counts_map(db, [product.id])
+    resp = _build_product_response(
+        product,
+        cat.name if cat else None,
+        bool(cat.has_dual_serial) if cat else False,
+        dispatched_map.get(product.id, 0),
+    )
 
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
@@ -465,11 +501,15 @@ async def deactivate_product(
     await db.commit()
     await db.refresh(product)
 
-    cat_res = await db.execute(select(Category.name).where(Category.id == product.category_id))
-    cat_name = cat_res.scalar_one_or_none()
-
-    resp = ProductResponse.model_validate(product)
-    resp.category_name = cat_name
+    cat_res = await db.execute(select(Category).where(Category.id == product.category_id))
+    cat = cat_res.scalar_one_or_none()
+    dispatched_map = await _get_dispatched_counts_map(db, [product.id])
+    resp = _build_product_response(
+        product,
+        cat.name if cat else None,
+        bool(cat.has_dual_serial) if cat else False,
+        dispatched_map.get(product.id, 0),
+    )
 
     await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
@@ -507,9 +547,13 @@ async def reactivate_product(
     cat_res = await db.execute(select(Category).where(Category.id == product.category_id))
     cat = cat_res.scalar_one_or_none()
 
-    resp = ProductResponse.model_validate(product)
-    resp.category_name = cat.name if cat else None
-    resp.has_dual_serial = cat.has_dual_serial if cat else False
+    dispatched_map = await _get_dispatched_counts_map(db, [product.id])
+    resp = _build_product_response(
+        product,
+        cat.name if cat else None,
+        bool(cat.has_dual_serial) if cat else False,
+        dispatched_map.get(product.id, 0),
+    )
 
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
@@ -637,9 +681,13 @@ async def assign_product_brand(
     await db.commit()
     await db.refresh(product)
 
-    resp = ProductResponse.model_validate(product)
-    resp.category_name = target_cat.name
-    resp.has_dual_serial = target_cat.has_dual_serial
+    dispatched_map = await _get_dispatched_counts_map(db, [product.id])
+    resp = _build_product_response(
+        product,
+        target_cat.name,
+        bool(target_cat.has_dual_serial),
+        dispatched_map.get(product.id, 0),
+    )
 
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
@@ -660,7 +708,7 @@ async def list_product_serials(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # 1. Outward subquery per serial
+    # 1. Active outward subquery per serial
     outward_subq = (
         select(
             OutwardLine.serial_number_id,
@@ -671,6 +719,10 @@ async def list_product_serials(
         )
         .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
         .join(Shop, OutwardLine.shop_id == Shop.id)
+        .where(
+            OutwardLine.is_cancelled == False,
+            OutwardBatch.is_cancelled == False,
+        )
         .distinct(OutwardLine.serial_number_id)
         .order_by(OutwardLine.serial_number_id, OutwardLine.created_at.desc())
         .subquery()
@@ -736,11 +788,12 @@ async def list_product_serials(
             )
         )
 
-    # 3. Unmatched outward lines for this product (recorded only)
+    # 3. Unmatched or cross-product (model-mismatch) outward lines dispatched under this product
     unmatched_query = (
         select(
             OutwardLine.id,
             OutwardLine.serial_text,
+            OutwardLine.serial_number_id,
             OutwardLine.unit_type,
             OutwardLine.transaction_date,
             OutwardLine.created_at,
@@ -750,9 +803,15 @@ async def list_product_serials(
         )
         .join(OutwardBatch, OutwardLine.batch_id == OutwardBatch.id)
         .join(Shop, OutwardLine.shop_id == Shop.id)
+        .outerjoin(SerialNumber, OutwardLine.serial_number_id == SerialNumber.id)
         .where(
             OutwardLine.product_id == product_id,
-            OutwardLine.serial_number_id == None,
+            OutwardLine.is_cancelled == False,
+            OutwardBatch.is_cancelled == False,
+            or_(
+                OutwardLine.serial_number_id == None,
+                SerialNumber.product_id != product_id,
+            ),
         )
         .order_by(OutwardLine.created_at.desc())
     )
@@ -764,7 +823,7 @@ async def list_product_serials(
                 id=f"outward_{u.id}",
                 serial_number=u.serial_text,
                 status="dispatched",
-                status_label="Recorded only",
+                status_label="Model mismatch" if u.serial_number_id else "Recorded only",
                 unit_type=u.unit_type,
                 inward_date=None,
                 inward_ref=None,

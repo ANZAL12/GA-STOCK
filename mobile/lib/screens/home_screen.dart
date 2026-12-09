@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import '../services/background_sync_service.dart';
 import '../services/hardware_scanner_service.dart';
 import '../services/offline_queue_service.dart';
 import '../services/offline_manager.dart';
@@ -39,6 +40,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _refreshQueueCount();
+    BackgroundSyncService().start();
     WebSocketService().connect();
     _api.preWarmCache();
     SessionRecoveryService().init();

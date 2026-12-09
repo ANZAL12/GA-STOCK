@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_device_optional, get_current_user
+from app.core.timestamps import resolve_offline_timestamps
 from app.database import get_db
 from app.models.audit import AuditLog
 from app.models.enums import HistoryAction, InspectionResult, SerialStatus
@@ -183,11 +184,18 @@ async def record_return(
     )
     sn = sn_res.scalar_one_or_none()
 
+    resolved_ts, effective_return_date = resolve_offline_timestamps(
+        req.created_at, req.return_date, req.model_fields_set, date_field="return_date"
+    )
+    ts_kwargs = {"created_at": resolved_ts} if resolved_ts else {}
+
     old_status = None
     if sn:
         old_status = sn.status
         sn.status = SerialStatus.returned
         sn.last_shop_id = shop.id
+        if resolved_ts:
+            sn.updated_at = resolved_ts
         sn_id = sn.id
     else:
         # Pre-go-live unmatched serial returned: create a new tracked SerialNumber record!
@@ -196,6 +204,7 @@ async def record_return(
             product_id=product.id,
             status=SerialStatus.returned,
             last_shop_id=shop.id,
+            **ts_kwargs,
         )
         db.add(sn)
         await db.flush()
@@ -215,12 +224,13 @@ async def record_return(
         outward_line_id=req.outward_line_id,
         shop_id=shop.id,
         product_id=product.id,
-        return_date=req.return_date,
+        return_date=effective_return_date,
         reason=req.reason.strip(),
         condition=req.condition.strip() if req.condition else None,
         received_by_user_id=current_user.id,
         device_id=device_id,
         remarks=req.remarks.strip() if req.remarks else None,
+        **ts_kwargs,
     )
     db.add(return_record)
     await db.flush()
@@ -237,6 +247,7 @@ async def record_return(
         user_id=current_user.id,
         device_id=device_id,
         remarks=f"Returned from {shop.name}. Reason: {req.reason}",
+        **ts_kwargs,
     )
     db.add(history)
 
@@ -254,6 +265,7 @@ async def record_return(
             "shop_name": shop.name,
             "reason": req.reason,
         },
+        **ts_kwargs,
     )
     db.add(audit)
 

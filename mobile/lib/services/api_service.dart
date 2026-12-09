@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
+import 'background_sync_service.dart';
 import 'offline_manager.dart';
 import 'offline_queue_service.dart';
 
@@ -118,6 +119,26 @@ class ApiService {
 
   void clearSerialCheckCache() {
     clearSerialCaches();
+  }
+
+  /// Refreshes in-memory caches from OfflineManager after native background service updates disk.
+  void syncFromOfflineCache() {
+    final offline = OfflineManager();
+    if (offline.products.isNotEmpty) {
+      _cachedProducts = List<Product>.from(offline.products);
+      _productsCacheTime = DateTime.now();
+    }
+    if (offline.categories.isNotEmpty) {
+      _cachedCategories = List<Category>.from(offline.categories);
+      _categoriesCacheTime = DateTime.now();
+    }
+    if (offline.shops.isNotEmpty) {
+      _cachedShops = List<Shop>.from(offline.shops);
+      _shopsCacheTime = DateTime.now();
+    }
+    final tv = offline.tallyVouchers;
+    _cachedTallyVouchers = List<TallySalesVoucher>.from(tv);
+    _tallyVouchersCacheTime = DateTime.now();
   }
 
   String get baseUrl => _baseUrl;
@@ -308,6 +329,7 @@ class ApiService {
       await prefs.setString('user_profile', jsonEncode(data['user']));
 
       startAccountStatusWatcher();
+      unawaited(BackgroundSyncService().start());
 
       return _currentUser!;
     } else {
@@ -322,6 +344,7 @@ class ApiService {
 
   Future<void> logout() async {
     stopAccountStatusWatcher();
+    unawaited(BackgroundSyncService().stop());
     _accessToken = null;
     _refreshToken = null;
     _currentUser = null;
@@ -576,11 +599,8 @@ class ApiService {
     } else if (type == 'tally_bill_created' && data is Map<String, dynamic>) {
       try {
         final voucher = TallySalesVoucher.fromJson(data);
-        final now = DateTime.now();
-        final todayStr = '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-        final vDateRaw = voucher.voucherDate.trim();
-        final isToday = vDateRaw.isEmpty || (vDateRaw.length >= 10 && vDateRaw.substring(0, 10) == todayStr);
-        if (isToday) {
+        final isEligible = voucher.createdAt == null || voucher.isForTodayOrSyncedToday();
+        if (isEligible) {
           latestTallyBillNotifier.value = voucher;
           if (!voucher.isProcessed && !voucher.isCancelled && !voucher.isDeleted) {
             OfflineManager().upsertTallyVoucher(voucher);
@@ -1230,6 +1250,13 @@ class ApiService {
     }
   }
 
+  String _formatLocalYmd(DateTime dt) {
+    final local = dt.toLocal();
+    final m = local.month.toString().padLeft(2, '0');
+    final d = local.day.toString().padLeft(2, '0');
+    return '${local.year}-$m-$d';
+  }
+
   Future<Map<String, dynamic>> submitInwardBatch({
     required String productId,
     required List<String> serialNumbers,
@@ -1237,6 +1264,8 @@ class ApiService {
     Map<String, String>? unitTypes,
     String? remarks,
     String? clientRequestId,
+    String? transactionDate,
+    DateTime? createdAt,
   }) async {
     clearSerialCheckCache();
     final res = await _authenticatedPost(
@@ -1249,6 +1278,11 @@ class ApiService {
         'unit_types': unitTypes,
         'remarks': remarks,
         'client_request_id': ?clientRequestId,
+        if (transactionDate != null && transactionDate.isNotEmpty)
+          'transaction_date': transactionDate
+        else if (createdAt != null)
+          'transaction_date': _formatLocalYmd(createdAt),
+        if (createdAt != null) 'created_at': createdAt.toUtc().toIso8601String(),
       }),
     );
 
@@ -1272,6 +1306,8 @@ class ApiService {
     String? invoiceReference,
     String? remarks,
     String? clientRequestId,
+    String? transactionDate,
+    DateTime? createdAt,
   }) async {
     clearSerialCheckCache();
     final res = await _authenticatedPost(
@@ -1281,6 +1317,11 @@ class ApiService {
         'invoice_reference': invoiceReference,
         'remarks': remarks,
         'client_request_id': ?clientRequestId,
+        if (transactionDate != null && transactionDate.isNotEmpty)
+          'transaction_date': transactionDate
+        else if (createdAt != null)
+          'transaction_date': _formatLocalYmd(createdAt),
+        if (createdAt != null) 'created_at': createdAt.toUtc().toIso8601String(),
       }),
     );
 
@@ -1442,6 +1483,8 @@ class ApiService {
     String? remarks,
     String? clientRequestId,
     String? tallyVoucherId,
+    String? transactionDate,
+    DateTime? createdAt,
   }) async {
     clearSerialCheckCache();
     final res = await _authenticatedPost(
@@ -1461,6 +1504,11 @@ class ApiService {
         'remarks': remarks,
         'client_request_id': ?clientRequestId,
         if (tallyVoucherId != null && tallyVoucherId.isNotEmpty) 'tally_voucher_id': tallyVoucherId,
+        if (transactionDate != null && transactionDate.isNotEmpty)
+          'transaction_date': transactionDate
+        else if (createdAt != null)
+          'transaction_date': _formatLocalYmd(createdAt),
+        if (createdAt != null) 'created_at': createdAt.toUtc().toIso8601String(),
       }),
     );
 
@@ -1492,6 +1540,8 @@ class ApiService {
     String? remarks,
     String? clientRequestId,
     String? tallyVoucherId,
+    String? transactionDate,
+    DateTime? createdAt,
   }) async {
     clearSerialCheckCache();
     final res = await _authenticatedPost(
@@ -1504,6 +1554,11 @@ class ApiService {
         'remarks': remarks?.trim().isEmpty == true ? null : remarks?.trim(),
         'client_request_id': ?clientRequestId,
         if (tallyVoucherId != null && tallyVoucherId.isNotEmpty) 'tally_voucher_id': tallyVoucherId,
+        if (transactionDate != null && transactionDate.isNotEmpty)
+          'transaction_date': transactionDate
+        else if (createdAt != null)
+          'transaction_date': _formatLocalYmd(createdAt),
+        if (createdAt != null) 'created_at': createdAt.toUtc().toIso8601String(),
       }),
     );
 
@@ -1846,11 +1901,8 @@ class ApiService {
           !(v.buyerName ?? '').toLowerCase().contains(q)) {
         return false;
       }
-      final rawDate = v.voucherDate.trim();
-      if (rawDate.length >= 10) {
-        final dPart = rawDate.substring(0, 10);
-        if (fromStr != null && dPart.compareTo(fromStr) < 0) return false;
-        if (toStr != null && dPart.compareTo(toStr) > 0) return false;
+      if (!v.matchesRangeOrSyncedInRange(fromStr, toStr)) {
+        return false;
       }
       return true;
     }).toList();
@@ -1976,6 +2028,9 @@ class ApiService {
       final m = toDate.month.toString().padLeft(2, '0');
       final d = toDate.day.toString().padLeft(2, '0');
       queryParams['to_date'] = '$y-$m-$d';
+    }
+    if (fromDate != null || toDate != null) {
+      queryParams['include_synced_in_range'] = 'true';
     }
     if (isProcessed != null) {
       queryParams['is_processed'] = isProcessed.toString();
@@ -2114,12 +2169,24 @@ class ApiService {
     }
   }
 
-  Future<bool> deleteTallyVoucher(String voucherId) async {
+  Future<bool> deleteTallyVoucher(String voucherId, {String? billNumber}) async {
     final uri = Uri.parse('$_baseUrl/tally/sales-vouchers/$voucherId');
-    final res = await _client.delete(uri, headers: _headers());
+    var res = await _client.delete(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+    if (res.statusCode == 401 && _refreshToken != null) {
+      final refreshed = await _refreshTokenNow();
+      if (refreshed) {
+        res = await _client.delete(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+      }
+    }
     if (res.statusCode == 200 || res.statusCode == 204) {
-      _cachedTallyVouchers?.removeWhere((v) => v.id == voucherId);
-      unawaited(OfflineManager().removeTallyVoucherLocally(voucherId: voucherId));
+      final bLow = billNumber?.trim().toLowerCase();
+      _cachedTallyVouchers?.removeWhere((v) =>
+          v.id == voucherId ||
+          (bLow != null && bLow.isNotEmpty && v.voucherNumber.trim().toLowerCase() == bLow));
+      unawaited(OfflineManager().removeTallyVoucherLocally(
+        voucherId: voucherId,
+        billNumber: billNumber,
+      ));
       return true;
     } else {
       String msg = 'Failed to delete voucher';

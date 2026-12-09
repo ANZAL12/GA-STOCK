@@ -34,6 +34,7 @@ class InwardBatchCreate(BaseModel):
     unit_types: Optional[dict[str, str]] = Field(default=None, description="Optional mapping of serial to unit_type (indoor/outdoor)")
     remarks: Optional[str] = None
     client_request_id: Optional[str] = Field(None, max_length=100)
+    created_at: Optional[datetime] = Field(None, description="Original offline scan/queue timestamp")
 
     @model_validator(mode="before")
     @classmethod
@@ -67,6 +68,7 @@ class InwardMultiBatchCreate(BaseModel):
     remarks: Optional[str] = None
     items: list[InwardProductBatchItem] = Field(..., min_length=1)
     client_request_id: Optional[str] = Field(None, max_length=100)
+    created_at: Optional[datetime] = Field(None, description="Original offline scan/queue timestamp")
 
 
 class InwardLineResponse(BaseModel):

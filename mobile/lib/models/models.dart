@@ -874,6 +874,7 @@ class TallySalesVoucher {
   final List<String> godowns;
   final List<TallyVoucherItem> items;
   final String? notes;
+  final String? createdAt;
 
   TallySalesVoucher({
     required this.id,
@@ -903,7 +904,40 @@ class TallySalesVoucher {
     required this.godowns,
     this.items = const [],
     this.notes,
+    this.createdAt,
   });
+
+  static String _fmtYmd(DateTime dt) =>
+      '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+
+  String? get localCreatedDateStr {
+    final raw = createdAt?.trim() ?? '';
+    if (raw.isEmpty) return null;
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) return raw.length >= 10 ? raw.substring(0, 10) : null;
+    return _fmtYmd(parsed.toLocal());
+  }
+
+  bool isForTodayOrSyncedToday([DateTime? refDate]) {
+    final todayStr = _fmtYmd(refDate ?? DateTime.now());
+    final vRaw = voucherDate.trim();
+    if (vRaw.length >= 10 && vRaw.substring(0, 10) == todayStr) return true;
+    final cDate = localCreatedDateStr;
+    if (cDate != null && cDate == todayStr) return true;
+    return vRaw.isEmpty && (cDate == null || cDate.isEmpty);
+  }
+
+  bool matchesRangeOrSyncedInRange(String? fromStr, String? toStr) {
+    if (fromStr == null && toStr == null) return true;
+    bool inRange(String? dPart) {
+      if (dPart == null || dPart.length < 10) return false;
+      final ymd = dPart.substring(0, 10);
+      if (fromStr != null && ymd.compareTo(fromStr) < 0) return false;
+      if (toStr != null && ymd.compareTo(toStr) > 0) return false;
+      return true;
+    }
+    return inRange(voucherDate.trim()) || inRange(localCreatedDateStr);
+  }
 
   factory TallySalesVoucher.fromJson(Map<String, dynamic> json) {
     final itms = (json['items'] as List<dynamic>? ?? [])
@@ -944,6 +978,7 @@ class TallySalesVoucher {
       godowns: gds,
       items: itms,
       notes: json['notes'],
+      createdAt: json['created_at']?.toString(),
     );
   }
 
@@ -975,6 +1010,7 @@ class TallySalesVoucher {
     List<String>? godowns,
     List<TallyVoucherItem>? items,
     String? notes,
+    String? createdAt,
   }) {
     return TallySalesVoucher(
       id: id ?? this.id,
@@ -1004,6 +1040,7 @@ class TallySalesVoucher {
       godowns: godowns ?? this.godowns,
       items: items ?? this.items,
       notes: notes ?? this.notes,
+      createdAt: createdAt ?? this.createdAt,
     );
   }
 
@@ -1036,6 +1073,7 @@ class TallySalesVoucher {
       'godowns': godowns,
       'items': items.map((e) => e.toJson()).toList(),
       'notes': notes,
+      'created_at': createdAt,
     };
   }
 }

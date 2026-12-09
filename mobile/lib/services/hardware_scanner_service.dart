@@ -127,6 +127,26 @@ class HardwareScannerService {
     };
   }
 
+  bool _isEditingOrNavigationKey(LogicalKeyboardKey key) {
+    return key == LogicalKeyboardKey.backspace ||
+        key == LogicalKeyboardKey.delete ||
+        key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.home ||
+        key == LogicalKeyboardKey.end ||
+        key == LogicalKeyboardKey.pageUp ||
+        key == LogicalKeyboardKey.pageDown;
+  }
+
+  bool _hasEditableTextFocus() {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    if (focusContext.widget is EditableText) return true;
+    return focusContext.findAncestorStateOfType<EditableTextState>() != null;
+  }
+
   bool _handleKeyEvent(KeyEvent event) {
     if (!isEnabled) return false;
 
@@ -137,6 +157,23 @@ class HardwareScannerService {
     // Allow hardware volume buttons through for physical volume adjustment
     if (key == LogicalKeyboardKey.audioVolumeUp ||
         key == LogicalKeyboardKey.audioVolumeDown) {
+      return false;
+    }
+
+    // Never intercept Backspace/Delete/cursor navigation keys so typing & editing
+    // in TextFields never closes or loses the soft keyboard.
+    if (_buffer.isEmpty && _isEditingOrNavigationKey(key)) {
+      return false;
+    }
+
+    // If an input field is actively focused, let soft keyboard Enter/Done pass through
+    // when no hardware scan burst is active.
+    if (_buffer.isEmpty &&
+        _hasEditableTextFocus() &&
+        (key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            physKey == PhysicalKeyboardKey.enter ||
+            physKey == PhysicalKeyboardKey.numpadEnter)) {
       return false;
     }
 

@@ -25,10 +25,6 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
 
   // --- 1. TALLY PRIME STYLE HEADER BOX ---
   const startY = 12;
-  const headerBoxHeight = 68;
-
-  // Outer border of header
-  doc.rect(margin, startY, contentWidth, headerBoxHeight);
 
   // Title Banner
   doc.setFont("helvetica", "bold");
@@ -50,7 +46,6 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
 
   // Vertical split between Consignor/Consignee (Left: 100mm) and Voucher Details (Right: 86mm)
   const splitX = margin + 100;
-  doc.line(splitX, startY + 11.5, splitX, startY + headerBoxHeight);
 
   // Horizontal divider on the left side (dividing Dispatcher from Consignee)
   const leftMidY = startY + 28;
@@ -78,32 +73,31 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
   doc.text("Stock Management & Automated Serial Register", textStartX, startY + 27);
 
   // Left Bottom: Consignee (Buyer / Dispatch To)
+  const leftMaxWidth = splitX - margin - 5;
   doc.setFont("helvetica", "bold");
   doc.setFontSize(7);
   doc.text("Consignee / Buyer (Dispatch To):", margin + 2.5, leftMidY + 4);
 
   doc.setFontSize(9);
-  doc.text(bill.shop_name, margin + 2.5, leftMidY + 8.5, {
-    maxWidth: splitX - margin - 5,
-  });
+  const nameLines = doc.splitTextToSize(bill.shop_name, leftMaxWidth);
+  doc.text(nameLines, margin + 2.5, leftMidY + 8.5);
 
-  let leftInfoY = leftMidY + 12.5;
+  let leftInfoY = leftMidY + 8.5 + nameLines.length * 4;
 
   // Show GSTIN / UIN if available
   if (bill.shop_gstin && bill.shop_gstin.trim()) {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7.2);
-    doc.text(`GSTIN / UIN: ${bill.shop_gstin.trim()}`, margin + 2.5, leftInfoY, {
-      maxWidth: splitX - margin - 5,
-    });
-    leftInfoY += 3.8;
+    const gstLines = doc.splitTextToSize(`GSTIN / UIN: ${bill.shop_gstin.trim()}`, leftMaxWidth);
+    doc.text(gstLines, margin + 2.5, leftInfoY);
+    leftInfoY += gstLines.length * 3.5;
   }
 
   // Show complete Address if available
   if (bill.shop_address && bill.shop_address.trim()) {
     doc.setFont("helvetica", "normal");
     doc.setFontSize(6.8);
-    const addrLines = doc.splitTextToSize(`Address: ${bill.shop_address.trim()}`, splitX - margin - 5);
+    const addrLines = doc.splitTextToSize(`Address: ${bill.shop_address.trim()}`, leftMaxWidth);
     doc.text(addrLines, margin + 2.5, leftInfoY);
     leftInfoY += addrLines.length * 3.2;
   }
@@ -116,10 +110,9 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
   if (locParts.length > 0) {
     doc.setFont("helvetica", "normal");
     doc.setFontSize(6.8);
-    doc.text(`Location: ${locParts.join(", ")}`, margin + 2.5, leftInfoY, {
-      maxWidth: splitX - margin - 5,
-    });
-    leftInfoY += 3.5;
+    const locLines = doc.splitTextToSize(`Location: ${locParts.join(", ")}`, leftMaxWidth);
+    doc.text(locLines, margin + 2.5, leftInfoY);
+    leftInfoY += locLines.length * 3.2 + 0.3;
   }
 
   // Show Phone & Contact Person if available
@@ -129,19 +122,18 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
   if (contactParts.length > 0) {
     doc.setFont("helvetica", "normal");
     doc.setFontSize(6.8);
-    doc.text(contactParts.join(" • "), margin + 2.5, leftInfoY, {
-      maxWidth: splitX - margin - 5,
-    });
-    leftInfoY += 3.5;
+    const contactLines = doc.splitTextToSize(contactParts.join(" • "), leftMaxWidth);
+    doc.text(contactLines, margin + 2.5, leftInfoY);
+    leftInfoY += contactLines.length * 3.2 + 0.3;
   }
 
   // Show Remarks if available
   if (bill.remarks && bill.remarks.trim()) {
     doc.setFont("helvetica", "italic");
     doc.setFontSize(6.5);
-    doc.text(`Remarks: ${bill.remarks.trim()}`, margin + 2.5, leftInfoY, {
-      maxWidth: splitX - margin - 5,
-    });
+    const remarkLines = doc.splitTextToSize(`Remarks: ${bill.remarks.trim()}`, leftMaxWidth);
+    doc.text(remarkLines, margin + 2.5, leftInfoY);
+    leftInfoY += remarkLines.length * 3.1;
   }
 
   // Right Side: Tally Voucher Meta Details
@@ -156,8 +148,9 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
     doc.text(label, labelX, rY);
     doc.setFont("helvetica", boldVal ? "bold" : "normal");
     doc.setFontSize(7.5);
-    doc.text(value, valX, rY, { maxWidth: maxValWidth });
-    rY += 4.8;
+    const valLines = doc.splitTextToSize(value, maxValWidth);
+    doc.text(valLines, valX, rY);
+    rY += Math.max(1, valLines.length) * 3.6 + 1.1;
   };
 
   addRightRow("Challan / Bill No.:", bill.bill_number, true);
@@ -187,6 +180,12 @@ export function buildBillPdf(bill: BillDetail): jsPDF {
       ? bill.destination.trim()
       : (bill.shop_city && bill.shop_city.trim() ? bill.shop_city.trim() : bill.shop_name);
   addRightRow("Destination:", destinationVal, false);
+
+  // Size header box dynamically to content so there is no excess trailing whitespace
+  const contentBottomY = Math.max(leftInfoY + 1.5, rY - 1.5, leftMidY + 14);
+  const headerBoxHeight = Math.ceil(contentBottomY - startY);
+  doc.rect(margin, startY, contentWidth, headerBoxHeight);
+  doc.line(splitX, startY + 11.5, splitX, startY + headerBoxHeight);
 
   // --- 2. TABLE 1: DESCRIPTION OF GOODS & QUANTITY BREAKDOWN ---
   let currentY = startY + headerBoxHeight + 4;

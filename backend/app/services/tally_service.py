@@ -405,6 +405,7 @@ class TallyXmlBuilder:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
         alter_id: Optional[int] = None,
+        require_einvoice: bool = True,
     ) -> str:
         sv_company = _clean_sv_company(company_name)
 
@@ -414,13 +415,20 @@ class TallyXmlBuilder:
         # CRITICAL TALLY PRIME PERFORMANCE OPTIMIZATION:
         # Place AlterFilt FIRST so Tally's filter pipeline discards all historical vouchers
         # via integer index comparison ($AlterID > X) before executing slower formula checks.
-        if alter_id is not None and alter_id > 0:
+        if alter_id is not None and alter_id >= 0:
             filters.append("<FILTER>AlterFilt</FILTER>")
             formulae.append(f'<SYSTEM TYPE="Formulae" NAME="AlterFilt">$AlterID &gt; {alter_id}</SYSTEM>')
 
         # Filter strictly for Sales invoices (or cancelled sales vouchers)
         filters.append("<FILTER>InvFilt</FILTER>")
         formulae.append('<SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>')
+
+        # Fetch only bills added to GST e-Invoice (IRN / Ack No present and IRN not cancelled), or cancelled bills
+        if require_einvoice:
+            filters.append("<FILTER>EInvFilt</FILTER>")
+            formulae.append(
+                '<SYSTEM TYPE="Formulae" NAME="EInvFilt">((NOT $$IsEmpty:$IRN OR NOT $$IsEmpty:$IRNAckNo) AND NOT $IRNCancelled) OR $IsCancelled</SYSTEM>'
+            )
 
         # Always apply date filters when provided (even when alter_id > 0) so
         # edited historical vouchers do not leak into current-day bill sync.
@@ -450,6 +458,7 @@ class TallyXmlBuilder:
         fetch_fields = (
             "VOUCHERNUMBER, VOUCHERTYPENAME, DATE, PARTYNAME, PARTYLEDGERNAME, ALTERID, MASTERID, GUID, "
             "STATENAME, PLACEOFSUPPLY, NARRATION, ISCANCELLED, ISDELETED, "
+            "IRN, IRNACKNO, IRNACKDATE, IRNCANCELLED, "
             "BASICBUYERNAME, BASICBUYERADDRESS.LIST, ADDRESS.LIST, PARTYGSTIN, LEDGERGSTIN, "
             "ALLINVENTORYENTRIES.STOCKITEMNAME, ALLINVENTORYENTRIES.STOCKITEMID, ALLINVENTORYENTRIES.PARTNO, "
             "ALLINVENTORYENTRIES.ACTUALQTY, ALLINVENTORYENTRIES.BILLEDQTY, ALLINVENTORYENTRIES.UNIT, "
@@ -479,6 +488,35 @@ class TallyXmlBuilder:
             {filter_tags_str}
           </COLLECTION>
           {formulae_tags_str}
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+    @staticmethod
+    def build_max_alter_id_request(company_name: Optional[str] = None) -> str:
+        """Lightweight TDL request fetching only ALTERID values to seed incremental baseline."""
+        sv_company = _clean_sv_company(company_name)
+        sv_block = f"<STATICVARIABLES>\n        {sv_company}\n      </STATICVARIABLES>" if sv_company else ""
+        return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>MaxAlterIdCollection</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      {sv_block}
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="MaxAlterIdCollection" ISINITIALIZE="Yes">
+            <TYPE>Voucher</TYPE>
+            <FETCH>ALTERID</FETCH>
+            <FILTER>InvFilt</FILTER>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>
         </TDLMESSAGE>
       </TDL>
     </DESC>
@@ -783,8 +821,13 @@ class TallyXmlParser:
                             address_lines.append(txt)
             address = ", ".join(address_lines) if address_lines else None
 
-            # 3. Narration
+            # 3. Narration & e-Invoice metadata (non-financial)
             narration = clean_xml_text(vch.find("NARRATION")) or None
+            irn = clean_xml_text(vch.find("IRN")) or None
+            irn_ack_no = clean_xml_text(vch.find("IRNACKNO")) or None
+            irn_ack_date = clean_xml_text(vch.find("IRNACKDATE")) or None
+            irn_cancelled = clean_xml_text(vch.find("IRNCANCELLED")).lower() in ("yes", "true", "1")
+            has_einvoice = bool((irn or irn_ack_no) and not irn_cancelled)
 
             # 4. Inventory items extraction (STRICTLY NON-FINANCIAL)
             items: List[Dict[str, Any]] = []
@@ -855,6 +898,16 @@ class TallyXmlParser:
                     "batch_details": {"allocations": batches} if len(batches) > 1 else None,
                 })
 
+            raw_meta: Dict[str, Any] = {}
+            if narration:
+                raw_meta["narration"] = narration
+            if irn:
+                raw_meta["irn"] = irn
+            if irn_ack_no:
+                raw_meta["irn_ack_no"] = irn_ack_no
+            if irn_ack_date:
+                raw_meta["irn_ack_date"] = irn_ack_date
+
             vouchers.append({
                 "guid": guid,
                 "alter_id": alter_id,
@@ -873,8 +926,12 @@ class TallyXmlParser:
                 "company_name": detected_company or default_company,
                 "is_cancelled": is_cancelled,
                 "is_deleted": is_deleted,
+                "has_einvoice": has_einvoice,
+                "irn": irn,
+                "irn_ack_no": irn_ack_no,
+                "irn_cancelled": irn_cancelled,
                 "notes": narration,
-                "raw_metadata": {"narration": narration} if narration else None,
+                "raw_metadata": raw_meta or None,
                 "items": items,
             })
 
@@ -1186,6 +1243,8 @@ class TallySyncService:
     _cached_probe_at: float = 0.0
     _endpoint_cooldown_until: Dict[str, float] = {}
     _last_full_alter_poll_at: Dict[str, float] = {}
+    _startup_today_reconciled_keys: set[str] = set()
+    _verified_alter_keys: set[str] = set()
     _discovered_endpoints: List[Tuple[str, int, Optional[str]]] = []
     _last_discovery_at: float = 0.0
     _PROBE_CACHE_TTL_SEC: float = 60.0
@@ -1227,6 +1286,29 @@ class TallySyncService:
         return cls._discovered_endpoints
 
     @classmethod
+    async def _fetch_company_max_alter_id(
+        cls,
+        ep_host: str,
+        ep_port: int,
+        ep_url: Optional[str],
+        comp: Optional[str],
+    ) -> Optional[int]:
+        """Lightweight read-only query fetching max Sales AlterID for a single Tally host+company."""
+        try:
+            seed_req = TallyXmlBuilder.build_max_alter_id_request(comp)
+            seed_xml = await TallyHttpClient.post_xml(ep_host, ep_port, seed_req, ep_url, timeout=15.0)
+            seed_root = ET.fromstring(sanitize_tally_xml(seed_xml))
+            seed_alters = [
+                int(el.text.strip())
+                for el in seed_root.iter("ALTERID")
+                if el.text and el.text.strip().isdigit()
+            ]
+            return max(seed_alters) if seed_alters else 0
+        except Exception as se:
+            logger.debug(f"[TallySync] Max AlterID lookup skipped for {comp}: {se}")
+            return None
+
+    @classmethod
     def _load_alter_cache(cls) -> None:
         if cls._alter_cache_loaded:
             return
@@ -1236,7 +1318,7 @@ class TallySyncService:
                 raw = json.loads(cls._alter_cache_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     for k, v in raw.items():
-                        if isinstance(k, str) and isinstance(v, int) and v > 0:
+                        if isinstance(k, str) and isinstance(v, int) and v >= 0:
                             cls._endpoint_alter_ids[k] = v
         except Exception as e:
             logger.debug(f"[TallySync] Could not load alter cache: {e}")
@@ -1815,15 +1897,31 @@ class TallySyncService:
             if isinstance(v_date, str):
                 v_date = parse_tally_date(v_date)
 
-            # Check existing voucher
+            # Check existing voucher by GUID
             res = await db.execute(
                 select(TallySalesVoucher).where(TallySalesVoucher.guid == guid)
             )
             existing_vch = res.scalar_one_or_none()
 
+            if not existing_vch and v_data.get("voucher_number") and v_date is not None:
+                # Also honor user-deleted bills matching the same voucher number + date
+                # (e.g., if synced from a sibling Tally PC with a different GUID)
+                vnum_norm = v_data["voucher_number"].strip().lower()
+                del_res = await db.execute(
+                    select(TallySalesVoucher).where(
+                        TallySalesVoucher.is_deleted == True,
+                        func.lower(func.trim(TallySalesVoucher.voucher_number)) == vnum_norm,
+                        TallySalesVoucher.voucher_date == v_date,
+                    ).limit(1)
+                )
+                if del_res.scalar_one_or_none() is not None:
+                    continue
+
             if existing_vch:
                 if existing_vch.is_deleted:
                     # User / admin deleted this bill in GA STOCK; keep it deleted and never resurrect
+                    if alter_id is not None and (existing_vch.alter_id is None or alter_id > existing_vch.alter_id):
+                        existing_vch.alter_id = alter_id
                     continue
 
                 # Cancellation status
@@ -2012,6 +2110,7 @@ class TallySyncService:
                     "is_cancelled": vch.is_cancelled,
                     "is_deleted": vch.is_deleted,
                     "is_processed": vch.is_processed,
+                    "created_at": (vch.created_at or datetime.now().astimezone()).isoformat(),
                     "item_count": len(vch.items),
                     "total_quantity": sum(i.quantity for i in vch.items),
                     "godowns": list({i.godown_name for i in vch.items if i.godown_name}),
@@ -2690,6 +2789,7 @@ class TallySyncService:
         force_full: bool = False,
         source: str = "DIRECT_HTTP",
         record_empty_history: bool = True,
+        require_einvoice: bool = True,
     ) -> Optional[TallySyncHistory]:
         """
         Executes a synchronization run against all configured/reachable Tally HTTP endpoints.
@@ -2849,34 +2949,54 @@ class TallySyncService:
                     if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
                         continue
                     alter_key = f"{base_url}|{comp or ''}"
-                    if force_full or (from_date is not None and from_date < today):
+                    today_reconcile_key = f"{alter_key}|{today.isoformat()}"
+                    if force_full or from_date is not None or to_date is not None:
                         alter_id = None
-                    elif alter_key in cls._endpoint_alter_ids and cls._endpoint_alter_ids[alter_key] > 0:
-                        alter_id = cls._endpoint_alter_ids[alter_key]
+                    elif today_reconcile_key not in cls._startup_today_reconciled_keys:
+                        # On first poll per (host, company, day) — or after manual sync / DB restore —
+                        # query all of today's e-invoiced bills without AlterID cutoff so no bill is missed.
+                        cls._startup_today_reconciled_keys.add(today_reconcile_key)
+                        alter_id = None
                     else:
-                        # Resilient per-company fallback: inspect max alter_id in DB for this exact company
-                        db_comp_alter_res = await db.execute(
-                            select(func.max(TallySalesVoucher.alter_id)).where(TallySalesVoucher.company_name == comp)
-                        )
-                        db_comp_max = db_comp_alter_res.scalar()
-                        if db_comp_max and db_comp_max > 0:
-                            alter_id = int(db_comp_max)
-                            cls._endpoint_alter_ids[alter_key] = alter_id
-                            alter_cache_dirty = True
-                        elif is_single_target and cfg.company_name == comp and cfg.last_alter_id > 0:
-                            # Only use cfg.last_alter_id if the company name strictly matches
-                            alter_id = cfg.last_alter_id
+                        if alter_key in cls._endpoint_alter_ids and cls._endpoint_alter_ids[alter_key] >= 0:
+                            alter_id = cls._endpoint_alter_ids[alter_key]
+                        elif len(endpoints) <= 1 and len(reachable) <= 1:
+                            # Per-company DB fallback is only safe for a single Tally endpoint,
+                            # since separate Tally PCs sharing a company name have independent AlterIDs
+                            db_comp_alter_res = await db.execute(
+                                select(func.max(TallySalesVoucher.alter_id)).where(TallySalesVoucher.company_name == comp)
+                            )
+                            db_comp_max = db_comp_alter_res.scalar()
+                            if db_comp_max and db_comp_max > 0:
+                                alter_id = int(db_comp_max)
+                                cls._endpoint_alter_ids[alter_key] = alter_id
+                                alter_cache_dirty = True
+                            elif is_single_target and cfg.company_name == comp and cfg.last_alter_id > 0:
+                                alter_id = cfg.last_alter_id
+                            else:
+                                alter_id = None
                         else:
                             alter_id = None
 
-                    # Strictly scope normal sync to current day (today) or explicit requested date
-                    eff_from_date = from_date or default_from_date
+                    # When an incremental AlterID baseline exists and no explicit date range was requested,
+                    # query strictly by $AlterID > alter_id so newly created bills in older Tally company
+                    # periods (e.g. 2023-24 ending 2026-04-01) still sync immediately without pulling old bills.
+                    use_incremental_only = (
+                        not force_full
+                        and from_date is None
+                        and to_date is None
+                        and alter_id is not None
+                        and alter_id >= 0
+                    )
+                    req_from_date = None if use_incremental_only else (from_date or default_from_date)
+                    req_to_date = None if use_incremental_only else eff_to_date
 
                     req_xml = TallyXmlBuilder.build_sales_vouchers_request(
                         company_name=comp,
-                        from_date=eff_from_date,
-                        to_date=eff_to_date,
+                        from_date=req_from_date,
+                        to_date=req_to_date,
                         alter_id=alter_id,
+                        require_einvoice=require_einvoice,
                     )
                     try:
                         resp_xml = await TallyHttpClient.post_xml(
@@ -2892,6 +3012,41 @@ class TallySyncService:
                         break
 
                     parsed_vouchers = TallyXmlParser.parse_sales_vouchers(resp_xml, default_company=comp)
+                    if (
+                        not parsed_vouchers
+                        and not force_full
+                        and from_date is None
+                        and to_date is None
+                        and alter_id is not None
+                        and alter_id > 0
+                        and alter_key not in cls._verified_alter_keys
+                    ):
+                        cls._verified_alter_keys.add(alter_key)
+                        actual_max = await cls._fetch_company_max_alter_id(ep_host, ep_port, ep_url, comp)
+                        if actual_max is not None and actual_max < alter_id:
+                            logger.warning(
+                                f"[TallySync] Resetting stale AlterID for {alter_key} ({alter_id} -> {actual_max}) and resyncing today"
+                            )
+                            cls._endpoint_alter_ids[alter_key] = actual_max
+                            alter_cache_dirty = True
+                            alter_id = None
+                            req_from_date = today
+                            req_to_date = today
+                            heal_req = TallyXmlBuilder.build_sales_vouchers_request(
+                                company_name=comp,
+                                from_date=today,
+                                to_date=today,
+                                alter_id=None,
+                                require_einvoice=require_einvoice,
+                            )
+                            try:
+                                resp_xml = await TallyHttpClient.post_xml(
+                                    ep_host, ep_port, heal_req, ep_url, timeout=45.0
+                                )
+                                parsed_vouchers = TallyXmlParser.parse_sales_vouchers(resp_xml, default_company=comp)
+                            except Exception as he:
+                                logger.debug(f"[TallySync] Heal today sync skipped for {comp}: {he}")
+
                     if not active_company:
                         detected_comps = TallyXmlParser.parse_companies(resp_xml)
                         if detected_comps:
@@ -2904,19 +3059,24 @@ class TallySyncService:
                         [v["alter_id"] for v in parsed_vouchers if v.get("alter_id") is not None],
                         default=cls._endpoint_alter_ids.get(alter_key, 0),
                     )
-                    if alter_id:
+                    if alter_id is not None:
                         parsed_vouchers = [
                             v for v in parsed_vouchers
                             if v.get("alter_id") is None or v["alter_id"] > alter_id
                         ]
-                    if not force_full:
+                    if not force_full and req_from_date is not None and req_to_date is not None:
                         parsed_vouchers = [
                             v for v in parsed_vouchers
                             if (v.get("is_cancelled") or v.get("is_deleted"))
                             or (
                                 v.get("voucher_date") is not None
-                                and eff_from_date <= v["voucher_date"] <= eff_to_date
+                                and req_from_date <= v["voucher_date"] <= req_to_date
                             )
+                        ]
+                    if require_einvoice:
+                        parsed_vouchers = [
+                            v for v in parsed_vouchers
+                            if v.get("has_einvoice") or v.get("is_cancelled") or v.get("is_deleted")
                         ]
 
                     fetched_count += len(parsed_vouchers)
@@ -2935,6 +3095,17 @@ class TallySyncService:
                             alter_cache_dirty = True
                         if ep_max_alter > cfg.last_alter_id:
                             cfg.last_alter_id = ep_max_alter
+                    elif (
+                        not force_full
+                        and from_date is None
+                        and to_date is None
+                        and alter_key not in cls._endpoint_alter_ids
+                    ):
+                        # Seed baseline max AlterID for unseen/new-period Tally companies without importing historical bills
+                        seed_max = await cls._fetch_company_max_alter_id(ep_host, ep_port, ep_url, comp)
+                        if seed_max is not None:
+                            cls._endpoint_alter_ids[alter_key] = seed_max
+                            alter_cache_dirty = True
 
             if alter_cache_dirty:
                 cls._save_alter_cache()
@@ -3108,6 +3279,7 @@ class TallyBackgroundWorker:
         async with self._lock:
             self._is_syncing = True
             try:
+                TallySyncService._startup_today_reconciled_keys.clear()
                 async with AsyncSessionLocal() as session:
                     res = await TallySyncService.sync_masters_from_tally(
                         session,
@@ -3132,6 +3304,7 @@ class TallyBackgroundWorker:
         async with self._lock:
             self._is_syncing = True
             try:
+                TallySyncService._startup_today_reconciled_keys.clear()
                 async with AsyncSessionLocal() as session:
                     history = await TallySyncService.perform_sync(
                         session,

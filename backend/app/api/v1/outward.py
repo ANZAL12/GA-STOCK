@@ -8,6 +8,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_device_optional, get_current_user, require_admin
+from app.core.timestamps import resolve_offline_timestamps
 from app.core.websocket_manager import ws_manager
 from app.database import get_db
 from app.models.audit import AuditLog
@@ -535,13 +536,18 @@ async def create_outward_batch(
                         ),
                     )
 
+    resolved_ts, effective_tx_date = resolve_offline_timestamps(
+        req.created_at, req.transaction_date, req.model_fields_set
+    )
+    ts_kwargs = {"created_at": resolved_ts} if resolved_ts else {}
+
     # 7. Create OutwardBatch
     batch = OutwardBatch(
         product_id=product.id,
         shop_id=shop.id,
         bill_number=req.bill_number.strip() if req.bill_number else None,
         delivery_reference=req.delivery_reference.strip() if req.delivery_reference else None,
-        transaction_date=req.transaction_date,
+        transaction_date=effective_tx_date,
         dispatched_by_user_id=current_user.id,
         device_id=device_id,
         quantity=len(cleaned_items),
@@ -549,6 +555,7 @@ async def create_outward_batch(
         unmatched_count=0,
         flagged_count=0,
         remarks=req.remarks.strip() if req.remarks else None,
+        **ts_kwargs,
     )
     db.add(batch)
     await db.flush()
@@ -569,11 +576,12 @@ async def create_outward_batch(
                 serial_number_id=None,
                 product_id=product.id,
                 shop_id=shop.id,
-                transaction_date=req.transaction_date,
+                transaction_date=effective_tx_date,
                 is_matched=False,
                 is_flagged_for_review=False,
                 flag_reason="Not matched to an inward record (pre-go-live stock)",
                 unit_type=u_type,
+                **ts_kwargs,
             )
             db.add(line)
             await db.flush()
@@ -590,6 +598,7 @@ async def create_outward_batch(
                 user_id=current_user.id,
                 device_id=device_id,
                 remarks=f"Dispatched (recorded only){f' [{u_type.capitalize()}]' if u_type else ''}",
+                **ts_kwargs,
             )
             db.add(history)
 
@@ -615,6 +624,8 @@ async def create_outward_batch(
                 flagged_cnt += 1
                 sn.status = SerialStatus.dispatched
                 sn.last_shop_id = shop.id
+                if resolved_ts:
+                    sn.updated_at = resolved_ts
 
                 line = OutwardLine(
                     batch_id=batch.id,
@@ -622,11 +633,12 @@ async def create_outward_batch(
                     serial_number_id=sn.id,
                     product_id=product.id,
                     shop_id=shop.id,
-                    transaction_date=req.transaction_date,
+                    transaction_date=effective_tx_date,
                     is_matched=False,
                     is_flagged_for_review=True,
                     flag_reason=f"Registered under model ID {sn.product_id}",
                     unit_type=u_type or sn.unit_type,
+                    **ts_kwargs,
                 )
                 db.add(line)
                 await db.flush()
@@ -643,6 +655,7 @@ async def create_outward_batch(
                     user_id=current_user.id,
                     device_id=device_id,
                     remarks="Dispatched with model mismatch warning (flagged for review)",
+                    **ts_kwargs,
                 )
                 db.add(history)
 
@@ -664,6 +677,8 @@ async def create_outward_batch(
                 flagged_cnt += 1
                 sn.status = SerialStatus.dispatched
                 sn.last_shop_id = shop.id
+                if resolved_ts:
+                    sn.updated_at = resolved_ts
 
                 line = OutwardLine(
                     batch_id=batch.id,
@@ -671,11 +686,12 @@ async def create_outward_batch(
                     serial_number_id=sn.id,
                     product_id=product.id,
                     shop_id=shop.id,
-                    transaction_date=req.transaction_date,
+                    transaction_date=effective_tx_date,
                     is_matched=False,
                     is_flagged_for_review=True,
                     flag_reason=f"Previous status was '{old_status.value}'",
                     unit_type=u_type or sn.unit_type,
+                    **ts_kwargs,
                 )
                 db.add(line)
                 await db.flush()
@@ -692,6 +708,7 @@ async def create_outward_batch(
                     user_id=current_user.id,
                     device_id=device_id,
                     remarks=f"Dispatched with status conflict ('{old_status.value}')",
+                    **ts_kwargs,
                 )
                 db.add(history)
 
@@ -713,6 +730,8 @@ async def create_outward_batch(
                 matched_cnt += 1
                 sn.status = SerialStatus.dispatched
                 sn.last_shop_id = shop.id
+                if resolved_ts:
+                    sn.updated_at = resolved_ts
 
                 line = OutwardLine(
                     batch_id=batch.id,
@@ -720,11 +739,12 @@ async def create_outward_batch(
                     serial_number_id=sn.id,
                     product_id=product.id,
                     shop_id=shop.id,
-                    transaction_date=req.transaction_date,
+                    transaction_date=effective_tx_date,
                     is_matched=True,
                     is_flagged_for_review=False,
                     flag_reason=None,
                     unit_type=u_type or sn.unit_type,
+                    **ts_kwargs,
                 )
                 db.add(line)
                 await db.flush()
@@ -741,6 +761,7 @@ async def create_outward_batch(
                     user_id=current_user.id,
                     device_id=device_id,
                     remarks=None,
+                    **ts_kwargs,
                 )
                 db.add(history)
 
@@ -783,6 +804,7 @@ async def create_outward_batch(
             "flagged_count": flagged_cnt,
             "delivery_reference": batch.delivery_reference,
         },
+        **ts_kwargs,
     )
     db.add(audit)
 
@@ -811,7 +833,7 @@ async def create_outward_batch(
     for t_vch in vouchers_to_mark:
         if not t_vch.is_processed:
             t_vch.is_processed = True
-            t_vch.processed_at = datetime.now()
+            t_vch.processed_at = resolved_ts or datetime.now(timezone.utc)
             t_vch.processed_by_id = current_user.id
             t_vch.notes = f"Dispatched via GA STOCK Outward (Bill: {batch.bill_number or 'Direct'})"
             vouchers_to_broadcast.append(t_vch)
@@ -1181,6 +1203,11 @@ async def create_outward_multi_batch(
                             ),
                         )
 
+    resolved_ts, effective_tx_date = resolve_offline_timestamps(
+        req.created_at, req.transaction_date, req.model_fields_set
+    )
+    ts_kwargs = {"created_at": resolved_ts} if resolved_ts else {}
+
     # 11. Process and record all batches in this single atomic transaction
     created_batches: list[OutwardBatch] = []
     created_batch_responses: list[OutwardBatchResponse] = []
@@ -1198,7 +1225,7 @@ async def create_outward_multi_batch(
             shop_id=shop.id,
             bill_number=req.bill_number.strip() if req.bill_number else None,
             delivery_reference=req.delivery_reference.strip() if req.delivery_reference else None,
-            transaction_date=req.transaction_date,
+            transaction_date=effective_tx_date,
             dispatched_by_user_id=current_user.id,
             device_id=device_id,
             quantity=len(batch_cleaned),
@@ -1206,6 +1233,7 @@ async def create_outward_multi_batch(
             unmatched_count=0,
             flagged_count=0,
             remarks=req.remarks.strip() if req.remarks else None,
+            **ts_kwargs,
         )
         db.add(batch)
         await db.flush()
@@ -1226,11 +1254,12 @@ async def create_outward_multi_batch(
                     serial_number_id=None,
                     product_id=product.id,
                     shop_id=shop.id,
-                    transaction_date=req.transaction_date,
+                    transaction_date=effective_tx_date,
                     is_matched=False,
                     is_flagged_for_review=False,
                     flag_reason="Not matched to an inward record (pre-go-live stock)",
                     unit_type=u_type,
+                    **ts_kwargs,
                 )
                 db.add(line)
                 await db.flush()
@@ -1247,6 +1276,7 @@ async def create_outward_multi_batch(
                     user_id=current_user.id,
                     device_id=device_id,
                     remarks=f"Dispatched (recorded only){f' [{u_type.capitalize()}]' if u_type else ''}",
+                    **ts_kwargs,
                 )
                 db.add(history)
 
@@ -1271,6 +1301,8 @@ async def create_outward_multi_batch(
                     flagged_cnt += 1
                     sn.status = SerialStatus.dispatched
                     sn.last_shop_id = shop.id
+                    if resolved_ts:
+                        sn.updated_at = resolved_ts
 
                     line = OutwardLine(
                         batch_id=batch.id,
@@ -1278,11 +1310,12 @@ async def create_outward_multi_batch(
                         serial_number_id=sn.id,
                         product_id=product.id,
                         shop_id=shop.id,
-                        transaction_date=req.transaction_date,
+                        transaction_date=effective_tx_date,
                         is_matched=False,
                         is_flagged_for_review=True,
                         flag_reason=f"Registered under model ID {sn.product_id}",
                         unit_type=u_type or sn.unit_type,
+                        **ts_kwargs,
                     )
                     db.add(line)
                     await db.flush()
@@ -1299,6 +1332,7 @@ async def create_outward_multi_batch(
                         user_id=current_user.id,
                         device_id=device_id,
                         remarks="Dispatched with model mismatch warning (flagged for review)",
+                        **ts_kwargs,
                     )
                     db.add(history)
 
@@ -1319,6 +1353,8 @@ async def create_outward_multi_batch(
                     flagged_cnt += 1
                     sn.status = SerialStatus.dispatched
                     sn.last_shop_id = shop.id
+                    if resolved_ts:
+                        sn.updated_at = resolved_ts
 
                     line = OutwardLine(
                         batch_id=batch.id,
@@ -1326,11 +1362,12 @@ async def create_outward_multi_batch(
                         serial_number_id=sn.id,
                         product_id=product.id,
                         shop_id=shop.id,
-                        transaction_date=req.transaction_date,
+                        transaction_date=effective_tx_date,
                         is_matched=False,
                         is_flagged_for_review=True,
                         flag_reason=f"Previous status was '{old_status.value}'",
                         unit_type=u_type or sn.unit_type,
+                        **ts_kwargs,
                     )
                     db.add(line)
                     await db.flush()
@@ -1347,6 +1384,7 @@ async def create_outward_multi_batch(
                         user_id=current_user.id,
                         device_id=device_id,
                         remarks=f"Dispatched with status conflict ('{old_status.value}')",
+                        **ts_kwargs,
                     )
                     db.add(history)
 
@@ -1367,6 +1405,8 @@ async def create_outward_multi_batch(
                     matched_cnt += 1
                     sn.status = SerialStatus.dispatched
                     sn.last_shop_id = shop.id
+                    if resolved_ts:
+                        sn.updated_at = resolved_ts
 
                     line = OutwardLine(
                         batch_id=batch.id,
@@ -1374,11 +1414,12 @@ async def create_outward_multi_batch(
                         serial_number_id=sn.id,
                         product_id=product.id,
                         shop_id=shop.id,
-                        transaction_date=req.transaction_date,
+                        transaction_date=effective_tx_date,
                         is_matched=True,
                         is_flagged_for_review=False,
                         flag_reason=None,
                         unit_type=u_type or sn.unit_type,
+                        **ts_kwargs,
                     )
                     db.add(line)
                     await db.flush()
@@ -1395,6 +1436,7 @@ async def create_outward_multi_batch(
                         user_id=current_user.id,
                         device_id=device_id,
                         remarks=None,
+                        **ts_kwargs,
                     )
                     db.add(history)
 
@@ -1467,6 +1509,7 @@ async def create_outward_multi_batch(
             "delivery_reference": req.delivery_reference,
             "bill_number": req.bill_number,
         },
+        **ts_kwargs,
     )
     db.add(audit)
 
@@ -1495,7 +1538,7 @@ async def create_outward_multi_batch(
     for t_vch in vouchers_to_mark:
         if not t_vch.is_processed:
             t_vch.is_processed = True
-            t_vch.processed_at = datetime.now()
+            t_vch.processed_at = resolved_ts or datetime.now(timezone.utc)
             t_vch.processed_by_id = current_user.id
             t_vch.notes = f"Dispatched via GA STOCK Outward (Bill: {req.bill_number or 'Direct'})"
             vouchers_to_broadcast.append(t_vch)

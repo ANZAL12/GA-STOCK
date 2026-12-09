@@ -135,6 +135,8 @@ class _OutwardScreenState extends State<OutwardScreen> {
       unitType: _outwardUnitType,
       currentStep: _currentStep,
       items: _scannedItems.map((e) => e.toJson()).toList(),
+      tallyVoucherJson: _tallyVoucher?.toJson(),
+      selectedTallyItemId: _selectedTallyItemId,
     );
     SessionRecoveryService().saveDraftDebounced(draft);
   }
@@ -194,6 +196,35 @@ class _OutwardScreenState extends State<OutwardScreen> {
       if (_selectedProduct == null && _scannedItems.isNotEmpty && _scannedItems.first.product != null) {
         _selectedProduct = _scannedItems.first.product;
         _activeFilterModelId = _selectedProduct!.id;
+      }
+
+      if (draft.tallyVoucherJson != null) {
+        try {
+          _tallyVoucher = TallySalesVoucher.fromJson(draft.tallyVoucherJson!);
+          _selectedTallyItemId = draft.selectedTallyItemId;
+        } catch (e) {
+          debugPrint('Error restoring Tally voucher from draft: $e');
+        }
+      } else if (draft.billNumber != null && draft.billNumber!.trim().isNotEmpty) {
+        final bLow = draft.billNumber!.trim().toLowerCase();
+        final pool = <TallySalesVoucher>[
+          ...?_api.cachedTallyVouchers,
+          ...OfflineManager().tallyVouchers,
+        ];
+        final matchedVch = pool.where((v) => v.voucherNumber.trim().toLowerCase() == bLow).firstOrNull;
+        if (matchedVch != null) {
+          _tallyVoucher = matchedVch;
+        }
+      }
+      if (_tallyVoucher != null) {
+        if (_selectedTallyItemId == null && _tallyVoucher!.items.isNotEmpty) {
+          final selId = _selectedProduct?.id;
+          final matchedItem = selId != null
+              ? _tallyVoucher!.items.where((it) => _resolveTallyProduct(it).id == selId).firstOrNull
+              : null;
+          _selectedTallyItemId = (matchedItem ?? _tallyVoucher!.items.first).id;
+        }
+        _loadTallyVoucherFresh(_tallyVoucher!.id);
       }
 
       _currentStep = 3;
@@ -5504,9 +5535,13 @@ class _OutwardScreenState extends State<OutwardScreen> {
                       icon: Icon(Icons.qr_code_scanner, size: context.isLandscapeTablet ? 18 : (context.isTablet ? 28 : 20)),
                       label: Flexible(
                         child: Text(
-                          _selectedProduct?.hasDualSerial == true
-                              ? 'Continuous Scan (${_selectedProduct?.model} - ${_outwardUnitType == "indoor" ? "Indoor" : "Outdoor"})'
-                              : 'Continuous Scan (${_selectedProduct?.model ?? "Model"})',
+                          _tallyVoucher != null
+                              ? (_selectedProduct?.hasDualSerial == true
+                                  ? '${_selectedProduct?.model ?? "Model"} - ${_outwardUnitType == "indoor" ? "Indoor" : "Outdoor"}'
+                                  : (_selectedProduct?.model ?? 'Model'))
+                              : (_selectedProduct?.hasDualSerial == true
+                                  ? 'Continuous Scan (${_selectedProduct?.model} - ${_outwardUnitType == "indoor" ? "Indoor" : "Outdoor"})'
+                                  : 'Continuous Scan (${_selectedProduct?.model ?? "Model"})'),
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: context.isLandscapeTablet ? 13 : (context.isTablet ? 17 : 13),

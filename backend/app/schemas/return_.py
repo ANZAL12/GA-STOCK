@@ -31,6 +31,7 @@ class ReturnCreateRequest(BaseModel):
     reason: str = Field(..., min_length=1, description="Reason for return")
     condition: Optional[str] = Field(None, max_length=100, description="Physical condition of unit")
     remarks: Optional[str] = None
+    created_at: Optional[datetime] = Field(None, description="Original offline scan/queue timestamp")
 
 
 class ReturnInspectRequest(BaseModel):

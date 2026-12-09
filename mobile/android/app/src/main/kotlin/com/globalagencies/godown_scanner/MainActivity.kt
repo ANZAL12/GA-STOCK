@@ -1,10 +1,22 @@
 package com.globalagencies.godown_scanner
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.WindowManager
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -12,9 +24,11 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val VOLUME_CHANNEL = "com.globalagencies.godown_scanner/volume_key"
     private val SCANNER_CHANNEL = "com.globalagencies.godown_scanner/scanner"
+    private val BG_SYNC_CHANNEL = "com.globalagencies.godown_scanner/background_sync"
 
     private var volumeChannel: MethodChannel? = null
     private var scannerChannel: MethodChannel? = null
+    private var bgSyncChannel: MethodChannel? = null
 
     private var isInterceptingVolume = false
     private var isVolumePressed = false
@@ -28,8 +42,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Ensure Android soft keyboard never steals focus or pops up when a physical scanner is connected
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        // Ensure Android soft keyboard stays hidden until user taps an input, while preserving adjustResize
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -70,6 +87,90 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 else -> result.notImplemented()
+            }
+        }
+
+        // 3. Background live sync channel (starts/stops persistent Android Foreground Service)
+        bgSyncChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BG_SYNC_CHANNEL)
+        TallyBackgroundSyncService.onCacheUpdatedCallback = { eventType ->
+            bgSyncChannel?.invokeMethod("onCacheUpdated", eventType)
+        }
+        bgSyncChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startService" -> {
+                    requestNotificationPermissionIfNeeded()
+                    TallyBackgroundSyncService.startIfAuthenticated(this)
+                    result.success(true)
+                }
+                "stopService" -> {
+                    TallyBackgroundSyncService.stop(this)
+                    result.success(true)
+                }
+                "areNotificationsEnabled" -> {
+                    val enabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+                    result.success(enabled)
+                }
+                "requestNotificationPermission" -> {
+                    requestNotificationPermissionIfNeeded()
+                    result.success(NotificationManagerCompat.from(this).areNotificationsEnabled())
+                }
+                "openNotificationSettings" -> {
+                    try {
+                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                putExtra(Settings.EXTRA_CHANNEL_ID, "ga_scanner_new_bill_channel")
+                            }
+                        } else {
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            }
+                        }
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        try {
+                            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(fallback)
+                        } catch (_: Exception) {}
+                    }
+                    result.success(true)
+                }
+                "isIgnoringBatteryOptimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        result.success(pm?.isIgnoringBatteryOptimizations(packageName) ?: true)
+                    } else {
+                        result.success(true)
+                    }
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {}
+                    }
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    5001
+                )
             }
         }
     }
@@ -152,6 +253,13 @@ class MainActivity : FlutterActivity() {
 
         // Allow volume keys to adjust volume when not in volume trigger mode
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.dispatchKeyEvent(event)
+        }
+
+        // Never intercept on-screen soft keyboard events or editing/navigation keys (e.g. Backspace)
+        val isVirtualSoftKey = (event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0 ||
+            event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
+        if (isVirtualSoftKey || isEditingOrNavKey(keyCode)) {
             return super.dispatchKeyEvent(event)
         }
 
@@ -259,6 +367,19 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
+    private fun isEditingOrNavKey(keyCode: Int): Boolean {
+        return keyCode == KeyEvent.KEYCODE_DEL ||
+                keyCode == KeyEvent.KEYCODE_FORWARD_DEL ||
+                keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                keyCode == KeyEvent.KEYCODE_MOVE_HOME ||
+                keyCode == KeyEvent.KEYCODE_MOVE_END ||
+                keyCode == KeyEvent.KEYCODE_PAGE_UP ||
+                keyCode == KeyEvent.KEYCODE_PAGE_DOWN
+    }
+
     private fun isModifierKey(keyCode: Int): Boolean {
         return keyCode == KeyEvent.KEYCODE_SHIFT_LEFT ||
                 keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT ||
@@ -356,11 +477,23 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
+    override fun onResume() {
+        super.onResume()
+        TallyBackgroundSyncService.isAppInForeground = true
+        bgSyncChannel?.invokeMethod("onCacheUpdated", "app_resumed")
+    }
+
     override fun onPause() {
         super.onPause()
+        TallyBackgroundSyncService.isAppInForeground = false
         if (isVolumePressed) {
             isVolumePressed = false
             volumeChannel?.invokeMethod("onVolumeKeyUp", null)
         }
+    }
+
+    override fun onDestroy() {
+        TallyBackgroundSyncService.onCacheUpdatedCallback = null
+        super.onDestroy()
     }
 }

@@ -19,6 +19,8 @@ class SessionDraft {
   final String? unitType;
   final int currentStep;
   final List<Map<String, dynamic>> items;
+  final Map<String, dynamic>? tallyVoucherJson;
+  final String? selectedTallyItemId;
 
   SessionDraft({
     required this.type,
@@ -34,12 +36,14 @@ class SessionDraft {
     this.unitType,
     this.currentStep = 1,
     required this.items,
+    this.tallyVoucherJson,
+    this.selectedTallyItemId,
   });
 
   String get typeTitle {
     switch (type) {
       case SessionType.outward:
-        return 'Outward Dispatch';
+        return tallyVoucherJson != null ? 'Tally Bill Outward' : 'Outward Dispatch';
       case SessionType.inward:
         if (inwardType == 'damaged') return 'Damaged Inward';
         if (inwardType == 'return') return 'Customer Return Inward';
@@ -63,6 +67,8 @@ class SessionDraft {
     'unit_type': unitType,
     'current_step': currentStep,
     'items': items,
+    if (tallyVoucherJson != null) 'tally_voucher': tallyVoucherJson,
+    if (selectedTallyItemId != null) 'selected_tally_item_id': selectedTallyItemId,
   };
 
   factory SessionDraft.fromJson(Map<String, dynamic> json) {
@@ -94,6 +100,10 @@ class SessionDraft {
       unitType: json['unit_type']?.toString(),
       currentStep: json['current_step'] is int ? json['current_step'] : 1,
       items: itemsList,
+      tallyVoucherJson: json['tally_voucher'] is Map
+          ? Map<String, dynamic>.from(json['tally_voucher'] as Map)
+          : null,
+      selectedTallyItemId: json['selected_tally_item_id']?.toString(),
     );
   }
 }

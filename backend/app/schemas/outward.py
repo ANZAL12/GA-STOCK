@@ -86,6 +86,7 @@ class OutwardBatchCreate(BaseModel):
     unit_types: Optional[dict[str, str]] = Field(default=None, description="Optional mapping of serial to unit_type")
     remarks: Optional[str] = None
     tally_voucher_id: Optional[Union[uuid.UUID, str]] = None
+    created_at: Optional[datetime] = Field(None, description="Original offline scan/queue timestamp")
 
     @field_validator("product_id", mode="before")
     @classmethod
@@ -157,6 +158,7 @@ class OutwardMultiBatchCreate(BaseModel):
     items: list[OutwardProductBatchItem] = Field(..., min_length=1)
     client_request_id: Optional[str] = Field(None, max_length=100)
     tally_voucher_id: Optional[Union[uuid.UUID, str]] = None
+    created_at: Optional[datetime] = Field(None, description="Original offline scan/queue timestamp")
 
     @field_validator("shop_id", mode="before")
     @classmethod

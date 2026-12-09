@@ -32,6 +32,7 @@ class OfflineManager {
   Timer? _healthCheckTimer;
   Timer? _offlineWarningTimer;
   DateTime? _disconnectedSince;
+  DateTime? _lastDispatchSyncAttemptAt;
   int _consecutiveFailures = 0;
   bool _isInitialized = false;
   bool _isSyncing = false;
@@ -41,20 +42,13 @@ class OfflineManager {
   List<Category> get categories => _categories;
   List<Shop> get shops => _shops;
   List<TallySalesVoucher> get tallyVouchers {
-    final todayStr = _todayIsoStr();
     return _tallyVouchers.where((v) {
       if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
       if (isLocallyProcessedVoucher(v)) return false;
-      final d = v.voucherDate.trim();
-      return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
+      return v.isForTodayOrSyncedToday();
     }).toList();
   }
   int get pendingDispatchCount => _queuedDispatches.length;
-
-  static String _todayIsoStr() {
-    final now = DateTime.now();
-    return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-  }
 
   bool isLocallyProcessedVoucher(TallySalesVoucher v) {
     final idKey = v.id.trim().toLowerCase();
@@ -108,7 +102,6 @@ class OfflineManager {
   void markOnline() {
     _consecutiveFailures = 0;
     _setOnlineStatus(true);
-    unawaited(syncPendingDispatches());
   }
 
   void setOffline(bool offline) {
@@ -131,6 +124,17 @@ class OfflineManager {
       if (_queuedDispatches.isNotEmpty) {
         unawaited(syncPendingDispatches());
       }
+    }
+  }
+
+  /// Reloads SharedPreferences from disk after background native service writes.
+  Future<void> reloadFromDisk() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      await _loadFromDisk();
+    } catch (e) {
+      debugPrint('[OfflineManager] reloadFromDisk failed: $e');
     }
   }
 
@@ -205,13 +209,9 @@ class OfflineManager {
       if (tvJson != null) {
         try {
           final List list = jsonDecode(tvJson);
-          final todayStr = _todayIsoStr();
           _tallyVouchers = list
               .map((e) => TallySalesVoucher.fromJson(Map<String, dynamic>.from(e as Map)))
-              .where((v) {
-                final d = v.voucherDate.trim();
-                return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
-              })
+              .where((v) => v.isForTodayOrSyncedToday())
               .toList();
         } catch (_) {}
       }
@@ -277,7 +277,7 @@ class OfflineManager {
     }
   }
 
-  void _setOnlineStatus(bool online) {
+  void _setOnlineStatus(bool online, {bool triggerQueueSync = true}) {
     if (online) {
       _consecutiveFailures = 0;
       _disconnectedSince = null;
@@ -290,9 +290,11 @@ class OfflineManager {
         syncStatusNotifier.value = 'Connected';
         // Auto-sync snapshot and queued dispatches silently on reconnect
         unawaited(syncFromBackend(silent: true));
-        unawaited(syncPendingDispatches());
-      } else {
-        // Automatically sync whenever pending queue items exist
+        if (triggerQueueSync) {
+          unawaited(syncPendingDispatches(force: true));
+        }
+      } else if (triggerQueueSync) {
+        // Automatically sync whenever pending queue items exist (rate-limited by cooldown)
         unawaited(OfflineQueueService().totalPendingCount().then((count) {
           if (count > 0 || _queuedDispatches.isNotEmpty) {
             unawaited(syncPendingDispatches());
@@ -389,7 +391,6 @@ class OfflineManager {
   }
 
   Future<void> saveTallyVouchers(List<TallySalesVoucher> vouchers) async {
-    final todayStr = _todayIsoStr();
     final serverIds = <String>{};
     final serverNums = <String>{};
     for (final v in vouchers) {
@@ -400,8 +401,7 @@ class OfflineManager {
     _tallyVouchers = vouchers.where((v) {
       if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
       if (isLocallyProcessedVoucher(v)) return false;
-      final d = v.voucherDate.trim();
-      return d.isEmpty || (d.length >= 10 && d.substring(0, 10) == todayStr);
+      return v.isForTodayOrSyncedToday();
     }).toList();
 
     try {
@@ -418,9 +418,7 @@ class OfflineManager {
       await removeTallyVoucherLocally(voucherId: voucher.id, billNumber: voucher.voucherNumber);
       return;
     }
-    final todayStr = _todayIsoStr();
-    final d = voucher.voucherDate.trim();
-    if (d.isNotEmpty && !(d.length >= 10 && d.substring(0, 10) == todayStr)) {
+    if (voucher.createdAt != null && !voucher.isForTodayOrSyncedToday()) {
       return;
     }
     if (isLocallyProcessedVoucher(voucher)) return;
@@ -773,7 +771,7 @@ class OfflineManager {
           await _saveToDisk();
         }
 
-        _setOnlineStatus(true);
+        _setOnlineStatus(true, triggerQueueSync: false);
         syncStatusNotifier.value = 'Data up to date';
         debugPrint('[OfflineManager] Snapshot successfully synced! Products: ${_products.length}, Categories: ${_categories.length}, Shops: ${_shops.length}, Serials: ${_serials.length}');
 
@@ -1238,10 +1236,16 @@ class OfflineManager {
         if (sList is List) totalUnits += sList.length;
       }
     }
+    final queuedAt = DateTime.tryParse(dispatchPayload['created_at']?.toString() ?? '') ?? DateTime.now();
+    final localQueued = queuedAt.toLocal();
+    final localYmd = '${localQueued.year}-${localQueued.month.toString().padLeft(2, '0')}-${localQueued.day.toString().padLeft(2, '0')}';
+    dispatchPayload['created_at'] ??= queuedAt.toUtc().toIso8601String();
+    dispatchPayload['transaction_date'] ??= localYmd;
+
     final batch = QueuedBatch(
       id: dispatchPayload['client_request_id']?.toString() ?? DateTime.now().millisecondsSinceEpoch.toString(),
       type: QueueType.outward,
-      createdAt: DateTime.now(),
+      createdAt: queuedAt,
       payload: Map<String, dynamic>.from(dispatchPayload),
       description: 'Outward: $shopName ($totalUnits units)',
     );
@@ -1249,7 +1253,7 @@ class OfflineManager {
 
     // Immediately try to auto-sync if connection is available or probe health
     if (isOnlineNotifier.value) {
-      unawaited(syncPendingDispatches());
+      unawaited(syncPendingDispatches(force: true));
     } else {
       unawaited(checkServerHealth(timeoutSeconds: 1));
     }
@@ -1257,11 +1261,17 @@ class OfflineManager {
 
   bool _isSyncingDispatches = false;
 
-  Future<void> syncPendingDispatches() async {
+  Future<void> syncPendingDispatches({bool force = false}) async {
     if (_isSyncingDispatches) return;
     if (!isOnlineNotifier.value) return;
+    if (!force &&
+        _lastDispatchSyncAttemptAt != null &&
+        DateTime.now().difference(_lastDispatchSyncAttemptAt!) < const Duration(seconds: 20)) {
+      return;
+    }
 
     _isSyncingDispatches = true;
+    _lastDispatchSyncAttemptAt = DateTime.now();
     try {
       // 1. Drain all items from OfflineQueueService
       try {
@@ -1279,6 +1289,8 @@ class OfflineManager {
       for (var dispatch in List<Map<String, dynamic>>.from(_queuedDispatches)) {
         try {
           final bool isMulti = dispatch.containsKey('items');
+          final dispTs = DateTime.tryParse(dispatch['created_at']?.toString() ?? '');
+          final dispDate = dispatch['transaction_date']?.toString();
           if (isMulti) {
             final rawItems = dispatch['items'] as List;
             final items = rawItems.map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -1289,6 +1301,8 @@ class OfflineManager {
               deliveryReference: dispatch['delivery_reference'],
               remarks: dispatch['remarks'],
               clientRequestId: dispatch['client_request_id'],
+              transactionDate: dispDate,
+              createdAt: dispTs,
             );
           } else {
             final serials = (dispatch['serial_numbers'] as List).map((e) => e.toString()).toList();
@@ -1300,6 +1314,8 @@ class OfflineManager {
               billNumber: dispatch['bill_number'],
               deliveryReference: dispatch['delivery_reference'],
               remarks: dispatch['remarks'],
+              transactionDate: dispDate,
+              createdAt: dispTs,
             );
           }
           // Successfully synced!

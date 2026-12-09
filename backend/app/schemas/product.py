@@ -57,6 +57,7 @@ class ProductResponse(BaseModel):
     description: Optional[str] = None
     opening_stock_qty: int
     current_stock_qty: int
+    dispatched_qty: int = 0
     has_had_inward: bool
     is_active: bool
     tally_guid: Optional[str] = None

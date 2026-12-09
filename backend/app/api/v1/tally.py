@@ -8,7 +8,7 @@ records into Tally Prime. All communications are strictly Export / Read-Only.
 import time
 import uuid
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -332,6 +332,10 @@ async def list_sales_vouchers(
     to_date: Optional[date] = Query(None, description="Filter vouchers to date"),
     is_processed: Optional[bool] = Query(None, description="Filter by GA STOCK processed state"),
     is_cancelled: Optional[bool] = Query(None, description="Filter by cancellation state"),
+    include_synced_in_range: bool = Query(
+        False,
+        description="Also include vouchers fetched into GA STOCK within the date range even if Tally voucher_date is older",
+    ),
     include_mock: bool = Query(False, description="Include mock / test vouchers"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -365,8 +369,10 @@ async def list_sales_vouchers(
             )
         )
 
+    vdate_filters = []
+    cdate_filters = []
     if from_date and isinstance(from_date, date):
-        query = query.where(
+        vdate_filters.append(
             or_(
                 TallySalesVoucher.voucher_date >= from_date,
                 and_(
@@ -375,8 +381,11 @@ async def list_sales_vouchers(
                 ),
             )
         )
+        if include_synced_in_range:
+            local_start = datetime.combine(from_date, datetime.min.time()).astimezone()
+            cdate_filters.append(TallySalesVoucher.created_at >= local_start)
     if to_date and isinstance(to_date, date):
-        query = query.where(
+        vdate_filters.append(
             or_(
                 TallySalesVoucher.voucher_date <= to_date,
                 and_(
@@ -385,16 +394,23 @@ async def list_sales_vouchers(
                 ),
             )
         )
+        if include_synced_in_range:
+            local_end = datetime.combine(to_date + timedelta(days=1), datetime.min.time()).astimezone()
+            cdate_filters.append(TallySalesVoucher.created_at < local_end)
+
+    if vdate_filters:
+        if include_synced_in_range and cdate_filters:
+            query = query.where(or_(and_(*vdate_filters), and_(*cdate_filters)))
+        else:
+            query = query.where(*vdate_filters)
     if is_processed is not None:
         query = query.where(TallySalesVoucher.is_processed == is_processed)
+    query = query.where(TallySalesVoucher.is_deleted == False)
     if is_cancelled is not None:
         query = query.where(TallySalesVoucher.is_cancelled == is_cancelled)
     else:
-        # Never return cancelled or deleted vouchers by default
-        query = query.where(
-            TallySalesVoucher.is_cancelled == False,
-            TallySalesVoucher.is_deleted == False,
-        )
+        # Never return cancelled vouchers by default
+        query = query.where(TallySalesVoucher.is_cancelled == False)
 
     query = query.order_by(
         desc(TallySalesVoucher.voucher_date),
@@ -922,7 +938,7 @@ async def mark_voucher_processed(
         raise HTTPException(status_code=404, detail="Tally sales voucher not found.")
 
     v.is_processed = processed
-    v.processed_at = datetime.now() if processed else None
+    v.processed_at = (v.processed_at or datetime.now(timezone.utc)) if processed else None
     v.processed_by_id = current_user.id if processed else None
     if notes is not None:
         v.notes = notes
