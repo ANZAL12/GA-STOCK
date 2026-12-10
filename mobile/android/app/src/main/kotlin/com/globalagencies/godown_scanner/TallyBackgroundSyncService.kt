@@ -59,7 +59,26 @@ class TallyBackgroundSyncService : Service() {
         var isAppInForeground: Boolean = false
 
         @Volatile
+        var pendingVouchersDirty: Boolean = false
+
+        @Volatile
+        var pendingSnapshotDirty: Boolean = false
+
+        @Volatile
         var onCacheUpdatedCallback: ((String) -> Unit)? = null
+
+        fun consumePendingUpdateEvent(): String? {
+            if (pendingSnapshotDirty) {
+                pendingSnapshotDirty = false
+                pendingVouchersDirty = false
+                return "snapshot_synced"
+            }
+            if (pendingVouchersDirty) {
+                pendingVouchersDirty = false
+                return "vouchers_synced"
+            }
+            return null
+        }
 
         fun startIfAuthenticated(context: Context) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -128,21 +147,32 @@ class TallyBackgroundSyncService : Service() {
             .build()
 
         createNotificationChannels()
-        seedAlertedKeysFromCache()
+        // Call startForeground immediately onCreate before any SharedPreferences/JSON work
+        // to avoid Android ForegroundServiceDidNotStartInTimeException / ANR on main thread.
         startForegroundNotification()
-        schedulePeriodicSafetySync()
-        connectWebSocket()
+        ioExecutor.execute {
+            if (isStopped) return@execute
+            seedAlertedKeysFromCache()
+            schedulePeriodicSafetySync()
+            connectWebSocket()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val token = prefs.getString("flutter.access_token", null)
-        if (token.isNullOrBlank()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (!wsConnected && webSocket == null) {
-            connectWebSocket()
+        startForegroundNotification()
+        if (!isStopped && !ioExecutor.isShutdown) {
+            ioExecutor.execute {
+                if (isStopped) return@execute
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val token = prefs.getString("flutter.access_token", null)
+                if (token.isNullOrBlank()) {
+                    stopSelf(startId)
+                    return@execute
+                }
+                if (!wsConnected && webSocket == null) {
+                    connectWebSocket()
+                }
+            }
         }
         return START_STICKY
     }
@@ -407,6 +437,7 @@ class TallyBackgroundSyncService : Service() {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 wsConnected = false
+                this@TallyBackgroundSyncService.webSocket = null
                 pingFuture?.cancel(true)
                 scheduleReconnect()
             }
@@ -414,6 +445,7 @@ class TallyBackgroundSyncService : Service() {
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.d(TAG, "Background WebSocket disconnected: ${t.message}")
                 wsConnected = false
+                this@TallyBackgroundSyncService.webSocket = null
                 pingFuture?.cancel(true)
                 scheduleReconnect()
             }
@@ -448,6 +480,8 @@ class TallyBackgroundSyncService : Service() {
         periodicFuture?.cancel(true)
         periodicFuture = ioExecutor.scheduleAtFixedRate({
             if (isStopped) return@scheduleAtFixedRate
+            // When app is actively in foreground with live WS, Flutter handles sync directly
+            if (isAppInForeground && wsConnected) return@scheduleAtFixedRate
             val now = System.currentTimeMillis()
             // Gentle PostgreSQL-only safety check: every 5m if WS alive, 60s if WS down
             val minIntervalMs = if (wsConnected) 300_000L else 60_000L
@@ -459,6 +493,10 @@ class TallyBackgroundSyncService : Service() {
 
     private fun handleWebSocketPayload(rawJson: String) {
         try {
+            // While Flutter UI is active in foreground, Dart's WebSocketService + OfflineManager
+            // already process all WS events in RAM without needing redundant disk commits/reloads.
+            if (isAppInForeground) return
+
             val obj = JSONObject(rawJson)
             val event = obj.optString("event", obj.optString("type", ""))
             val data = obj.optJSONObject("data") ?: return
@@ -600,6 +638,7 @@ class TallyBackgroundSyncService : Service() {
             }
 
             prefs.edit().putString("flutter.cache_tally_vouchers_json", result.toString()).commit()
+            pendingVouchersDirty = true
         }
     }
 
@@ -621,6 +660,7 @@ class TallyBackgroundSyncService : Service() {
                     updated.put(item)
                 }
                 prefs.edit().putString("flutter.cache_tally_vouchers_json", updated.toString()).commit()
+                pendingVouchersDirty = true
             } catch (_: Exception) {}
         }
     }
@@ -763,6 +803,7 @@ class TallyBackgroundSyncService : Service() {
                 hasSeededInitialAlertKeys = true
 
                 prefs.edit().putString("flutter.cache_tally_vouchers_json", filtered.toString()).commit()
+                pendingVouchersDirty = true
             }
             for (nv in newlyDiscovered) {
                 showNewBillNotification(
@@ -807,6 +848,7 @@ class TallyBackgroundSyncService : Service() {
                     editor.putString("flutter.cache_serials_snapshot_json", upperMap.toString())
                 }
                 editor.commit()
+                pendingSnapshotDirty = true
             }
             notifyFlutterUi("snapshot_synced")
         } catch (e: Exception) {
@@ -815,10 +857,14 @@ class TallyBackgroundSyncService : Service() {
     }
 
     private fun notifyFlutterUi(eventType: String) {
+        if (isStopped || !isAppInForeground) return
+        val cb = onCacheUpdatedCallback ?: return
         mainHandler.post {
-            try {
-                onCacheUpdatedCallback?.invoke(eventType)
-            } catch (_: Exception) {}
+            if (!isStopped && isAppInForeground) {
+                try {
+                    cb.invoke(eventType)
+                } catch (_: Exception) {}
+            }
         }
     }
 }

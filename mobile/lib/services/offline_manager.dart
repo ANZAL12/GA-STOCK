@@ -8,6 +8,49 @@ import 'api_service.dart';
 import 'offline_queue_service.dart';
 import 'websocket_service.dart';
 
+Map<String, Map<String, dynamic>> _decodeSerialsMapIsolate(String raw) {
+  final decoded = jsonDecode(raw);
+  final out = <String, Map<String, dynamic>>{};
+  if (decoded is Map) {
+    decoded.forEach((k, v) {
+      if (v is Map) {
+        out[k.toString().toUpperCase()] = Map<String, dynamic>.from(v);
+      }
+    });
+  }
+  return out;
+}
+
+List<Map<String, dynamic>> _decodeJsonListIsolate(String raw) {
+  final decoded = jsonDecode(raw);
+  if (decoded is List) {
+    return decoded
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+  return const [];
+}
+
+Map<String, dynamic> _decodeSnapshotResponseIsolate(String raw) {
+  final decoded = jsonDecode(raw);
+  if (decoded is! Map) return <String, dynamic>{};
+  final result = Map<String, dynamic>.from(decoded);
+  final rawSerials = result['serials'];
+  if (rawSerials is Map) {
+    final upper = <String, Map<String, dynamic>>{};
+    rawSerials.forEach((k, v) {
+      if (v is Map) {
+        upper[k.toString().toUpperCase()] = Map<String, dynamic>.from(v);
+      }
+    });
+    result['serials'] = upper;
+  }
+  return result;
+}
+
+String _encodeJsonIsolate(Object? value) => jsonEncode(value);
+
 class OfflineManager {
   static final OfflineManager _instance = OfflineManager._internal();
   factory OfflineManager() => _instance;
@@ -36,6 +79,12 @@ class OfflineManager {
   int _consecutiveFailures = 0;
   bool _isInitialized = false;
   bool _isSyncing = false;
+  Future<void>? _reloadInFlight;
+  bool _pendingFullReload = false;
+  bool _pendingVouchersReload = false;
+  Timer? _serialsSaveTimer;
+  Timer? _wsSyncDebounceTimer;
+  DateTime? _lastWsSnapshotSyncAt;
 
   Map<String, Map<String, dynamic>> get serials => _serials;
   List<Product> get products => _products;
@@ -127,70 +176,115 @@ class OfflineManager {
     }
   }
 
-  /// Reloads SharedPreferences from disk after background native service writes.
-  Future<void> reloadFromDisk() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      await _loadFromDisk();
-    } catch (e) {
-      debugPrint('[OfflineManager] reloadFromDisk failed: $e');
+  static bool _isVoucherOnlyEvent(String? eventType) {
+    switch (eventType) {
+      case 'vouchers_synced':
+      case 'tally_bill_created':
+      case 'tally_bill_processed':
+      case 'tally_bill_cancelled':
+      case 'bill_cancelled':
+        return true;
+      default:
+        return false;
     }
   }
 
-  Future<void> _loadFromDisk() async {
+  /// Reloads SharedPreferences from disk after background native service writes.
+  /// Coalesces overlapping triggers and scopes voucher-only updates so huge
+  /// serials/product caches are not re-decoded unnecessarily on the UI thread.
+  Future<void> reloadFromDisk({String? eventType}) async {
+    if (_isVoucherOnlyEvent(eventType)) {
+      _pendingVouchersReload = true;
+    } else {
+      _pendingFullReload = true;
+    }
+
+    if (_reloadInFlight != null) {
+      await _reloadInFlight;
+      return;
+    }
+
+    final completer = Completer<void>();
+    _reloadInFlight = completer.future;
+    try {
+      while (_pendingFullReload || _pendingVouchersReload) {
+        final doFull = _pendingFullReload;
+        _pendingFullReload = false;
+        _pendingVouchersReload = false;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        await _loadFromDisk(vouchersOnly: !doFull);
+      }
+    } catch (e) {
+      debugPrint('[OfflineManager] reloadFromDisk failed: $e');
+    } finally {
+      _reloadInFlight = null;
+      completer.complete();
+    }
+  }
+
+  Future<void> _loadFromDisk({bool vouchersOnly = false}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
 
-      // 1. Products
-      final pJson = prefs.getString('cache_products_json');
-      if (pJson != null) {
-        try {
-          final List list = jsonDecode(pJson);
-          _products = list.map((p) => Product.fromJson(p)).toList();
-        } catch (_) {}
-      }
+      if (!vouchersOnly) {
+        // 1. Products
+        final pJson = prefs.getString('cache_products_json');
+        if (pJson != null) {
+          try {
+            final list = pJson.length > 16384
+                ? await compute(_decodeJsonListIsolate, pJson)
+                : _decodeJsonListIsolate(pJson);
+            _products = list.map((p) => Product.fromJson(p)).toList();
+          } catch (_) {}
+        }
 
-      // 2. Categories
-      final cJson = prefs.getString('cache_categories_json');
-      if (cJson != null) {
-        try {
-          final List list = jsonDecode(cJson);
-          _categories = list.map((c) => Category.fromJson(c)).toList();
-        } catch (_) {}
-      }
+        // 2. Categories
+        final cJson = prefs.getString('cache_categories_json');
+        if (cJson != null) {
+          try {
+            final list = cJson.length > 16384
+                ? await compute(_decodeJsonListIsolate, cJson)
+                : _decodeJsonListIsolate(cJson);
+            _categories = list.map((c) => Category.fromJson(c)).toList();
+          } catch (_) {}
+        }
 
-      // 3. Shops
-      final sJson = prefs.getString('cache_shops_json');
-      if (sJson != null) {
-        try {
-          final List list = jsonDecode(sJson);
-          _shops = list.map((s) => Shop.fromJson(s)).toList();
-        } catch (_) {}
-      }
+        // 3. Shops
+        final sJson = prefs.getString('cache_shops_json');
+        if (sJson != null) {
+          try {
+            final list = sJson.length > 16384
+                ? await compute(_decodeJsonListIsolate, sJson)
+                : _decodeJsonListIsolate(sJson);
+            _shops = list.map((s) => Shop.fromJson(s)).toList();
+          } catch (_) {}
+        }
 
-      // 4. Serials snapshot
-      final snJson = prefs.getString('cache_serials_snapshot_json');
-      if (snJson != null) {
-        try {
-          final Map<String, dynamic> map = jsonDecode(snJson);
-          _serials.clear();
-          map.forEach((k, v) {
-            if (v is Map) {
-              _serials[k.toUpperCase()] = Map<String, dynamic>.from(v);
-            }
-          });
-        } catch (_) {}
-      }
+        // 4. Serials snapshot (heaviest payload: offload to background isolate when >16KB)
+        final snJson = prefs.getString('cache_serials_snapshot_json');
+        if (snJson != null) {
+          try {
+            final decoded = snJson.length > 16384
+                ? await compute(_decodeSerialsMapIsolate, snJson)
+                : _decodeSerialsMapIsolate(snJson);
+            _serials
+              ..clear()
+              ..addAll(decoded);
+          } catch (_) {}
+        }
 
-      // 5. Queued dispatches
-      final qJson = prefs.getString('offline_dispatch_queue_json');
-      if (qJson != null) {
-        try {
-          final List list = jsonDecode(qJson);
-          _queuedDispatches = list.map((e) => Map<String, dynamic>.from(e)).toList();
-          pendingDispatchCountNotifier.value = _queuedDispatches.length;
-        } catch (_) {}
+        // 5. Queued dispatches
+        final qJson = prefs.getString('offline_dispatch_queue_json');
+        if (qJson != null) {
+          try {
+            final list = qJson.length > 16384
+                ? await compute(_decodeJsonListIsolate, qJson)
+                : _decodeJsonListIsolate(qJson);
+            _queuedDispatches = list;
+            pendingDispatchCountNotifier.value = _queuedDispatches.length;
+          } catch (_) {}
+        }
       }
 
       // 6. Locally processed Tally keys (from offline dispatches awaiting sync)
@@ -208,24 +302,43 @@ class OfflineManager {
       final tvJson = prefs.getString('cache_tally_vouchers_json');
       if (tvJson != null) {
         try {
-          final List list = jsonDecode(tvJson);
+          final list = tvJson.length > 16384
+              ? await compute(_decodeJsonListIsolate, tvJson)
+              : _decodeJsonListIsolate(tvJson);
           _tallyVouchers = list
-              .map((e) => TallySalesVoucher.fromJson(Map<String, dynamic>.from(e as Map)))
+              .map((e) => TallySalesVoucher.fromJson(e))
               .where((v) => v.isForTodayOrSyncedToday())
               .toList();
         } catch (_) {}
       }
 
-      debugPrint('[OfflineManager] Loaded ${_serials.length} cached serials, ${_products.length} products, ${_categories.length} categories, ${_shops.length} shops, ${_tallyVouchers.length} tally bills');
+      debugPrint('[OfflineManager] Loaded ${_serials.length} cached serials, ${_products.length} products, ${_categories.length} categories, ${_shops.length} shops, ${_tallyVouchers.length} tally bills (vouchersOnly=$vouchersOnly)');
     } catch (e) {
       debugPrint('[OfflineManager] Error loading offline cache: $e');
     }
   }
 
-  Future<void> _saveToDisk() async {
+  Future<void> _saveToDisk({bool immediate = false}) async {
+    if (!immediate) {
+      _serialsSaveTimer?.cancel();
+      _serialsSaveTimer = Timer(const Duration(milliseconds: 600), () {
+        unawaited(_writeSerialsAndQueueToDisk());
+      });
+      return;
+    }
+    _serialsSaveTimer?.cancel();
+    _serialsSaveTimer = null;
+    await _writeSerialsAndQueueToDisk();
+  }
+
+  Future<void> _writeSerialsAndQueueToDisk() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('cache_serials_snapshot_json', jsonEncode(_serials));
+      final serialsCopy = Map<String, Map<String, dynamic>>.from(_serials);
+      final encodedSerials = serialsCopy.length > 100
+          ? await compute(_encodeJsonIsolate, serialsCopy)
+          : jsonEncode(serialsCopy);
+      await prefs.setString('cache_serials_snapshot_json', encodedSerials);
       await prefs.setString('offline_dispatch_queue_json', jsonEncode(_queuedDispatches));
     } catch (_) {}
   }
@@ -622,6 +735,19 @@ class OfflineManager {
     });
   }
 
+  void _scheduleDebouncedBackendSync() {
+    _wsSyncDebounceTimer?.cancel();
+    _wsSyncDebounceTimer = Timer(const Duration(milliseconds: 2500), () {
+      final now = DateTime.now();
+      if (_lastWsSnapshotSyncAt != null &&
+          now.difference(_lastWsSnapshotSyncAt!) < const Duration(seconds: 8)) {
+        return;
+      }
+      _lastWsSnapshotSyncAt = now;
+      unawaited(syncFromBackend(silent: true));
+    });
+  }
+
   void _handleWebSocketMessage(Map<String, dynamic> json) {
     try {
       final event = json['event']?.toString() ?? json['type']?.toString() ?? '';
@@ -634,13 +760,13 @@ class OfflineManager {
             updateShop(s);
           } catch (_) {}
         }
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'shop_deleted') {
         final id = data?['id']?.toString();
         if (id != null) {
           removeShop(id);
         }
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'product_created' || event == 'product_updated') {
         if (data is Map<String, dynamic>) {
           try {
@@ -648,13 +774,13 @@ class OfflineManager {
             updateProduct(p);
           } catch (_) {}
         }
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'product_deleted') {
         final id = data?['id']?.toString();
         if (id != null) {
           removeProduct(id);
         }
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'stock_updated') {
         if (data is Map<String, dynamic>) {
           final pid = data['product_id']?.toString();
@@ -665,7 +791,7 @@ class OfflineManager {
           }
         }
         ApiService().clearSerialCaches();
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'serial_updated') {
         if (data is Map<String, dynamic>) {
           final sn = data['serial']?.toString().toUpperCase();
@@ -680,7 +806,7 @@ class OfflineManager {
           }
         }
         ApiService().clearSerialCaches();
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       } else if (event == 'serial_deleted') {
         final sn = data?['serial']?.toString().toUpperCase();
         if (sn != null) {
@@ -688,7 +814,7 @@ class OfflineManager {
           _saveToDisk();
         }
         ApiService().clearSerialCaches();
-        syncFromBackend(silent: true);
+        _scheduleDebouncedBackendSync();
       }
     } catch (_) {}
   }
@@ -716,7 +842,9 @@ class OfflineManager {
       final res = await http.get(uri, headers: headers).timeout(const Duration(seconds: 8));
 
       if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
+        final data = res.body.length > 16384
+            ? await compute(_decodeSnapshotResponseIsolate, res.body)
+            : _decodeSnapshotResponseIsolate(res.body);
 
         // Update Products
         if (data['products'] is List) {
@@ -728,7 +856,11 @@ class OfflineManager {
               _products.add(op);
             }
           }
-          await prefs.setString('cache_products_json', jsonEncode(_products.map((p) => p.toJson()).toList()));
+          final prodsRaw = _products.map((p) => p.toJson()).toList();
+          final prodsStr = prodsRaw.length > 100
+              ? await compute(_encodeJsonIsolate, prodsRaw)
+              : jsonEncode(prodsRaw);
+          await prefs.setString('cache_products_json', prodsStr);
           api.invalidateProductCache();
         }
 
@@ -755,20 +887,26 @@ class OfflineManager {
               _shops.add(os);
             }
           }
-          await prefs.setString('cache_shops_json', jsonEncode(_shops.map((s) => s.toJson()).toList()));
+          final shopsRaw = _shops.map((s) => s.toJson()).toList();
+          final shopsStr = shopsRaw.length > 100
+              ? await compute(_encodeJsonIsolate, shopsRaw)
+              : jsonEncode(shopsRaw);
+          await prefs.setString('cache_shops_json', shopsStr);
           api.invalidateShopCache();
         }
 
         // Update Serials
         if (data['serials'] is Map) {
-          final Map<String, dynamic> sMap = data['serials'];
+          final sMap = data['serials'] as Map;
           _serials.clear();
           sMap.forEach((k, v) {
-            if (v is Map) {
-              _serials[k.toUpperCase()] = Map<String, dynamic>.from(v);
+            if (v is Map<String, dynamic>) {
+              _serials[k.toString()] = v;
+            } else if (v is Map) {
+              _serials[k.toString().toUpperCase()] = Map<String, dynamic>.from(v);
             }
           });
-          await _saveToDisk();
+          await _saveToDisk(immediate: true);
         }
 
         _setOnlineStatus(true, triggerQueueSync: false);
@@ -1199,7 +1337,7 @@ class OfflineManager {
   Future<void> queueDispatch(Map<String, dynamic> dispatchPayload) async {
     _queuedDispatches.add(dispatchPayload);
     pendingDispatchCountNotifier.value = _queuedDispatches.length;
-    await _saveToDisk();
+    await _saveToDisk(immediate: true);
 
     // Also mark each serial in local memory as dispatched right away to prevent reuse
     if (dispatchPayload['items'] is List) {
@@ -1281,7 +1419,7 @@ class OfflineManager {
       // 2. Clear _queuedDispatches to prevent duplicate submission
       _queuedDispatches.clear();
       pendingDispatchCountNotifier.value = 0;
-      await _saveToDisk();
+      await _saveToDisk(immediate: true);
 
       final api = ApiService();
       final List<Map<String, dynamic>> remaining = [];
@@ -1334,7 +1472,7 @@ class OfflineManager {
 
       _queuedDispatches = remaining;
       pendingDispatchCountNotifier.value = remaining.length;
-      await _saveToDisk();
+      await _saveToDisk(immediate: true);
 
       if (remaining.isEmpty) {
         syncStatusNotifier.value = 'All offline dispatches synced';

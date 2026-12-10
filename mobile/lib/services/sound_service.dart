@@ -12,10 +12,23 @@ class SoundService {
   AudioPool? _errorPool;
   AudioPlayer? _fallbackErrorPlayer;
   bool _initialized = false;
+  Future<void>? _initFuture;
+  Future<void>? _flushFuture;
   int _lastBeepMs = 0;
   int _lastErrorMs = 0;
 
   Future<void> init() async {
+    if (_initialized) return;
+    if (_initFuture != null) return _initFuture!;
+    _initFuture = _performInit();
+    try {
+      await _initFuture;
+    } finally {
+      _initFuture = null;
+    }
+  }
+
+  Future<void> _performInit() async {
     if (_initialized) return;
     try {
       await AudioPlayer.global.setAudioContext(AudioContext(
@@ -124,6 +137,16 @@ class SoundService {
   /// Purges all active audio tracks, stops pending buffers, and completely resets
   /// the sound subsystem to eliminate audio delays caused by Android AudioTrack exhaustion.
   Future<void> flush() async {
+    if (_flushFuture != null) return _flushFuture!;
+    _flushFuture = _performFlush();
+    try {
+      await _flushFuture;
+    } finally {
+      _flushFuture = null;
+    }
+  }
+
+  Future<void> _performFlush() async {
     _lastBeepMs = 0;
     _lastErrorMs = 0;
 

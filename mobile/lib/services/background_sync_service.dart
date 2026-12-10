@@ -32,7 +32,7 @@ class BackgroundSyncService {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onCacheUpdated') {
         final eventType = call.arguments?.toString() ?? 'updated';
-        await OfflineManager().reloadFromDisk();
+        await OfflineManager().reloadFromDisk(eventType: eventType);
         ApiService().syncFromOfflineCache();
         _updateController.add(eventType);
       }

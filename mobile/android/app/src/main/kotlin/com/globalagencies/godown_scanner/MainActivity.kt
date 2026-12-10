@@ -292,8 +292,8 @@ class MainActivity : FlutterActivity() {
 
         // Ensure soft keyboard doesn't capture or compose characters during hardware scan
         if (isPotentialScannerKey(event)) {
-            val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
             currentFocus?.let { view ->
+                val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
                 imm?.hideSoftInputFromWindow(view.windowToken, 0)
                 view.clearFocus()
             }
@@ -480,7 +480,10 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         TallyBackgroundSyncService.isAppInForeground = true
-        bgSyncChannel?.invokeMethod("onCacheUpdated", "app_resumed")
+        val pendingEvent = TallyBackgroundSyncService.consumePendingUpdateEvent()
+        if (pendingEvent != null) {
+            bgSyncChannel?.invokeMethod("onCacheUpdated", pendingEvent)
+        }
     }
 
     override fun onPause() {

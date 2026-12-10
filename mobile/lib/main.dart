@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'screens/login_screen.dart';
 import 'screens/splash_screen.dart';
@@ -7,12 +8,12 @@ import 'services/hardware_scanner_service.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
   // Bound image memory cache to avoid garbage collection stutter on 3GB RAM devices
   PaintingBinding.instance.imageCache.maximumSizeBytes = 40 * 1024 * 1024; // 40 MB
   PaintingBinding.instance.imageCache.maximumSize = 100;
-  await SoundService().init();
+  unawaited(SoundService().init());
   HardwareScannerService().init();
   runApp(const GodownScannerApp());
 }
