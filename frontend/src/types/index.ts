@@ -363,6 +363,14 @@ export interface BillListItem {
   models_summary: string[];
 }
 
+export interface BillListResponse {
+  items: BillListItem[];
+  total: number;
+  total_all: number;
+  total_active: number;
+  total_cancelled: number;
+}
+
 export interface CancelBillResponse {
   success: boolean;
   bill_number: string;
