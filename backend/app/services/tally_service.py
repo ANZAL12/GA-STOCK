@@ -1173,6 +1173,15 @@ class TallyHttpClient:
             return f"{clean_host}:{port}".rstrip("/")
         return f"http://{clean_host}:{port}"
 
+    @staticmethod
+    def _has_unauthorized_error(xml_text: str) -> bool:
+        if not xml_text:
+            return False
+        stripped = xml_text.strip().lower()
+        if stripped.startswith("unauthorized"):
+            return True
+        return bool(re.search(r"<lineerror>[^<]*unauthorized", xml_text, re.IGNORECASE))
+
     @classmethod
     async def post_xml(
         cls,
@@ -1190,6 +1199,10 @@ class TallyHttpClient:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, content=xml_payload.encode("utf-8"), headers=headers)
             resp.raise_for_status()
+            if cls._has_unauthorized_error(resp.text):
+                raise PermissionError(
+                    "TallyPrime returned Unauthorized Access (no company logged in or security blocked)."
+                )
             return resp.text
 
     @classmethod
@@ -1206,6 +1219,8 @@ class TallyHttpClient:
             resp_xml = await cls.post_xml(host, port, req_xml, tally_url, timeout=timeout)
             companies = TallyXmlParser.parse_companies(resp_xml)
             return True, "Successfully connected to TallyPrime.", companies
+        except PermissionError as pe:
+            return False, str(pe), []
         except httpx.ConnectError:
             url = cls.get_url(host, port, tally_url)
             return False, f"Cannot connect to Tally at {url}. Make sure TallyPrime is open with port {port} enabled.", []
@@ -1248,8 +1263,59 @@ class TallySyncService:
     _discovered_endpoints: List[Tuple[str, int, Optional[str]]] = []
     _last_discovery_at: float = 0.0
     _PROBE_CACHE_TTL_SEC: float = 60.0
+    _EMPTY_COMPANY_PROBE_TTL_SEC: float = 10.0
     _ENDPOINT_ERROR_COOLDOWN_SEC: float = 30.0
     _FULL_ALTER_SWEEP_SEC: float = 120.0
+
+    @staticmethod
+    def _extract_open_company_names(ep_companies: List[Dict[str, Any]]) -> List[str]:
+        return [
+            c["name"].strip()
+            for c in ep_companies
+            if c.get("name") and c["name"].strip() != "0" and not c["name"].strip().isdigit()
+        ]
+
+    @classmethod
+    def _resolve_target_companies(
+        cls,
+        ep_companies: List[Dict[str, Any]],
+        requested_company: Optional[str] = None,
+    ) -> List[str]:
+        """
+        Returns open company names on an endpoint, or [] if no company is open yet.
+        Never falls back to a default company name when Tally has no company loaded,
+        so TallyPrime never shows 'Unauthorized Access' at the company login screen.
+        """
+        open_names = cls._extract_open_company_names(ep_companies)
+        if not open_names:
+            return []
+        if requested_company:
+            return [requested_company] if requested_company in open_names else []
+        return list(dict.fromkeys(open_names))
+
+    @classmethod
+    async def _get_probe_results(
+        cls,
+        endpoints: List[Tuple[str, int, Optional[str]]],
+        force_probe: bool = False,
+        timeout: float = 3.0,
+    ) -> List[Tuple[str, int, Optional[str], bool, str, List[Dict[str, Any]]]]:
+        now_ts = time.time()
+        cached = cls._cached_probe_results
+        if not force_probe and cached is not None:
+            has_open_company = any(
+                p[3] and cls._extract_open_company_names(p[5])
+                for p in cached
+            )
+            ttl = cls._PROBE_CACHE_TTL_SEC if has_open_company else cls._EMPTY_COMPANY_PROBE_TTL_SEC
+            if (now_ts - cls._cached_probe_at) < ttl:
+                return cached
+
+        probe_results = await TallyHttpClient.probe_endpoints(endpoints, timeout=timeout)
+        cls._cached_probe_results = probe_results
+        cls._cached_probe_at = now_ts
+        cls._log_probe_statuses(probe_results, force_log=force_probe)
+        return probe_results
 
     @classmethod
     async def discover_lan_endpoints(cls, subnet_prefix: str = "192.168.1", force: bool = False) -> List[Tuple[str, int, Optional[str]]]:
@@ -2185,15 +2251,7 @@ class TallySyncService:
             return 0
 
         endpoints = cls.get_configured_endpoints(cfg)
-
-        now_ts = time.time()
-        if cls._cached_probe_results is not None and (now_ts - cls._cached_probe_at) < cls._PROBE_CACHE_TTL_SEC:
-            probes = cls._cached_probe_results
-        else:
-            probes = await TallyHttpClient.probe_endpoints(endpoints, timeout=3.0)
-            cls._cached_probe_results = probes
-            cls._cached_probe_at = now_ts
-            cls._log_probe_statuses(probes)
+        probes = await cls._get_probe_results(endpoints, force_probe=False, timeout=3.0)
 
         reachable = [p for p in probes if p[3]]
         if not reachable:
@@ -2207,19 +2265,9 @@ class TallySyncService:
             if time.time() < cls._endpoint_cooldown_until.get(base_url, 0.0):
                 continue
 
-            open_names = [
-                c["name"].strip()
-                for c in ep_companies
-                if c.get("name") and c["name"].strip() != "0" and not c["name"].strip().isdigit()
-            ]
-            if company_name:
-                if open_names and company_name not in open_names:
-                    continue
-                target_companies: List[Optional[str]] = [company_name]
-            elif open_names:
-                target_companies = list(dict.fromkeys(open_names))
-            else:
-                target_companies = [cfg.company_name]
+            target_companies = cls._resolve_target_companies(ep_companies, company_name)
+            if not target_companies:
+                continue
 
             for comp in target_companies:
                 if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
@@ -2233,6 +2281,8 @@ class TallySyncService:
                         for k, q in comp_map.items():
                             merged_stock_map[k] = merged_stock_map.get(k, 0) + q
                 except Exception as e:
+                    if isinstance(e, PermissionError):
+                        cls._cached_probe_results = None
                     cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
                     logger.debug(f"[TallySync] Stock qty poll skipped on {base_url} ({comp}): {e}")
                     break
@@ -2322,24 +2372,16 @@ class TallySyncService:
         }
 
         all_synced_product_ids = set()
+        any_company_attempted = False
         for ep_idx, (ep_host, ep_port, ep_url, _, _, ep_companies) in enumerate(reachable):
-            open_names = [
-                c["name"]
-                for c in ep_companies
-                if c.get("name") and c["name"].strip() != "0" and not c["name"].strip().isdigit()
-            ]
-            if company_name:
-                if open_names and company_name not in open_names:
-                    continue
-                target_companies: List[Optional[str]] = [company_name]
-            elif open_names:
-                target_companies = list(dict.fromkeys(open_names))
-            else:
-                target_companies = [cfg.company_name]
+            target_companies = cls._resolve_target_companies(ep_companies, company_name)
+            if not target_companies:
+                continue
 
             for comp in target_companies:
                 if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
                     continue
+                any_company_attempted = True
                 res = await cls._sync_masters_single(
                     db=db,
                     cfg=cfg,
@@ -2360,6 +2402,12 @@ class TallySyncService:
                     "shops_updated",
                 ):
                     agg[k] += int(res.get(k, 0))
+
+        if not any_company_attempted:
+            raise RuntimeError(
+                "TallyPrime is open, but no company is currently loaded or authorized. "
+                "Please open and log into a company in TallyPrime first."
+            )
 
         # Prune dead/historical Tally products not active in 2026 and with no GA STOCK activity
         if all_synced_product_ids:
@@ -2825,27 +2873,17 @@ class TallySyncService:
 
         endpoints = cls.get_configured_endpoints(cfg)
         cls._load_alter_cache()
-        now_ts = time.time()
-        use_cached_probe = (
-            not record_empty_history
-            and not force_full
-            and cls._cached_probe_results is not None
-            and (now_ts - cls._cached_probe_at) < cls._PROBE_CACHE_TTL_SEC
+        probe_results = await cls._get_probe_results(
+            endpoints,
+            force_probe=(record_empty_history or force_full),
+            timeout=3.0,
         )
-        if use_cached_probe:
-            probe_results = cls._cached_probe_results
-        else:
-            probe_results = await TallyHttpClient.probe_endpoints(endpoints, timeout=3.0)
-            cls._cached_probe_results = probe_results
-            cls._cached_probe_at = now_ts
-            cls._log_probe_statuses(probe_results, force_log=record_empty_history)
         reachable = [p for p in probe_results if p[3]]
 
         all_open_names: List[str] = []
         for _, _, _, _, _, ep_companies in reachable:
-            for c in ep_companies:
-                cname = (c.get("name") or "").strip()
-                if cname and cname != "0" and not cname.isdigit() and cname not in all_open_names:
+            for cname in cls._extract_open_company_names(ep_companies):
+                if cname not in all_open_names:
                     all_open_names.append(cname)
 
         if not company_name and all_open_names and (not active_company or active_company not in all_open_names):
@@ -2907,6 +2945,22 @@ class TallySyncService:
             await db.commit()
             return None
 
+        if not all_open_names:
+            wait_msg = (
+                "TallyPrime is open, waiting for a company to be opened/logged in."
+            )
+            cfg.last_sync_status = "WAITING_COMPANY"
+            cfg.last_sync_message = wait_msg
+            if history:
+                history.status = "FAILED"
+                history.completed_at = datetime.now()
+                history.error_message = wait_msg
+                await db.commit()
+                await db.refresh(history)
+                return history
+            await db.commit()
+            return None
+
         try:
             fetched_count = 0
             created = 0
@@ -2931,19 +2985,9 @@ class TallySyncService:
                     if time.time() < cooldown_until:
                         continue
 
-                ep_open = [
-                    c["name"].strip()
-                    for c in ep_companies
-                    if c.get("name") and c["name"].strip() != "0" and not c["name"].strip().isdigit()
-                ]
-                if company_name:
-                    if ep_open and company_name not in ep_open:
-                        continue
-                    target_companies: List[Optional[str]] = [company_name]
-                elif ep_open:
-                    target_companies = list(dict.fromkeys(ep_open))
-                else:
-                    target_companies = [active_company]
+                target_companies = cls._resolve_target_companies(ep_companies, company_name)
+                if not target_companies:
+                    continue
 
                 for comp in target_companies:
                     if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
@@ -3005,6 +3049,8 @@ class TallySyncService:
                         if not record_empty_history:
                             cls._last_full_alter_poll_at[alter_key] = time.time()
                     except Exception as e:
+                        if isinstance(e, PermissionError):
+                            cls._cached_probe_results = None
                         cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
                         if record_empty_history:
                             raise
