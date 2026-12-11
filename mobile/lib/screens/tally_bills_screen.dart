@@ -30,23 +30,44 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   bool _billAlertsEnabled = true;
   bool _osNotifEnabled = true;
   String? _errorMessage;
+  String? _offlineNotice;
 
-  DateTime get _effectiveFromDate {
+  DateTime get _effectiveToDate {
     final now = DateTime.now();
-    // Strictly current day only (today)
     return DateTime(now.year, now.month, now.day);
   }
 
-  bool _isTodayVoucher(TallySalesVoucher v) {
-    return v.isForTodayOrSyncedToday(_effectiveFromDate);
+  DateTime get _effectiveFromDate {
+    return _effectiveToDate.subtract(const Duration(days: 10));
+  }
+
+  bool _isRecentVoucher(TallySalesVoucher v) {
+    return v.isWithinLastDays(10, _effectiveToDate);
   }
 
   TallyStatus? _tallyStatus;
+  List<TallySalesVoucher> _allVouchers = [];
   List<TallySalesVoucher> _vouchers = [];
   StreamSubscription? _wsSubscription;
   StreamSubscription? _bgSyncSubscription;
   VoidCallback? _newBillSub;
   String? _openingVoucherId;
+  int _loadSeq = 0;
+
+  bool _matchesSearch(TallySalesVoucher v, [String? rawQuery]) {
+    final q = (rawQuery ?? _searchController.text).trim().toLowerCase();
+    if (q.isEmpty) return true;
+    return v.voucherNumber.toLowerCase().contains(q) ||
+        v.partyName.toLowerCase().contains(q) ||
+        (v.partyLedgerName ?? '').toLowerCase().contains(q) ||
+        (v.buyerName ?? '').toLowerCase().contains(q);
+  }
+
+  List<TallySalesVoucher> _filterVouchers(Iterable<TallySalesVoucher> source, [String? rawQuery]) {
+    return source
+        .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isRecentVoucher(v) && _matchesSearch(v, rawQuery))
+        .toList();
+  }
 
   @override
   void initState() {
@@ -59,11 +80,12 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         ? _api.cachedTallyVouchers!
         : OfflineManager().tallyVouchers;
     if (initialSource.isNotEmpty) {
-      final cachedFiltered = initialSource
-          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
+      final cachedAll = initialSource
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isRecentVoucher(v))
           .toList();
-      if (cachedFiltered.isNotEmpty) {
-        _vouchers = cachedFiltered;
+      if (cachedAll.isNotEmpty) {
+        _allVouchers = cachedAll;
+        _vouchers = _filterVouchers(cachedAll);
         _loading = false;
       }
     }
@@ -84,9 +106,12 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         try {
           final vch = TallySalesVoucher.fromJson(data);
 
-          // Strictly ignore dispatched, cancelled, deleted, or older-synced bills
-          if (vch.isProcessed || vch.isCancelled || vch.isDeleted || (vch.createdAt != null && !_isTodayVoucher(vch))) {
+          // Strictly ignore dispatched, cancelled, deleted, or older-than-10-days bills
+          if (vch.isProcessed || vch.isCancelled || vch.isDeleted || (vch.createdAt != null && !_isRecentVoucher(vch))) {
             setState(() {
+              _allVouchers.removeWhere((v) =>
+                  v.id == vch.id ||
+                  v.voucherNumber.trim().toLowerCase() == vch.voucherNumber.trim().toLowerCase());
               _vouchers.removeWhere((v) =>
                   v.id == vch.id ||
                   v.voucherNumber.trim().toLowerCase() == vch.voucherNumber.trim().toLowerCase());
@@ -94,18 +119,15 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
             return;
           }
 
-          final query = _searchController.text.trim().toLowerCase();
-          final matches = query.isEmpty ||
-              vch.voucherNumber.toLowerCase().contains(query) ||
-              vch.partyName.toLowerCase().contains(query);
+          setState(() {
+            _allVouchers.removeWhere((v) =>
+                v.id == vch.id ||
+                v.voucherNumber.trim().toLowerCase() == vch.voucherNumber.trim().toLowerCase());
+            _allVouchers.insert(0, vch);
+            _vouchers = _filterVouchers(_allVouchers);
+          });
 
-          if (matches) {
-            setState(() {
-              _vouchers.removeWhere((v) =>
-                  v.id == vch.id ||
-                  v.voucherNumber.trim().toLowerCase() == vch.voucherNumber.trim().toLowerCase());
-              _vouchers.insert(0, vch);
-            });
+          if (_matchesSearch(vch)) {
             HapticFeedback.mediumImpact();
             SoundService().playScannerBeep();
             final ledgerName = (vch.partyLedgerName != null && vch.partyLedgerName!.trim().isNotEmpty)
@@ -124,6 +146,9 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         final bNum = (data['bill_number'] ?? data['voucher_number'])?.toString().trim().toLowerCase();
         final bId = data['id']?.toString();
         setState(() {
+          _allVouchers.removeWhere((v) =>
+              (bId != null && v.id == bId) ||
+              (bNum != null && bNum.isNotEmpty && v.voucherNumber.trim().toLowerCase() == bNum));
           _vouchers.removeWhere((v) =>
               (bId != null && v.id == bId) ||
               (bNum != null && bNum.isNotEmpty && v.voucherNumber.trim().toLowerCase() == bNum));
@@ -132,6 +157,9 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         final processedId = data['id']?.toString();
         final voucherNum = data['voucher_number']?.toString().trim().toLowerCase();
         setState(() {
+          _allVouchers.removeWhere((x) =>
+              x.id == processedId ||
+              x.voucherNumber.trim().toLowerCase() == voucherNum);
           _vouchers.removeWhere((x) =>
               x.id == processedId ||
               x.voucherNumber.trim().toLowerCase() == voucherNum);
@@ -141,19 +169,14 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
 
     _newBillSub = () {
       final newBill = _api.latestTallyBillNotifier.value;
-      if (newBill != null && mounted && _isTodayVoucher(newBill)) {
-        final query = _searchController.text.trim().toLowerCase();
-        final matches = query.isEmpty ||
-            newBill.voucherNumber.toLowerCase().contains(query) ||
-            newBill.partyName.toLowerCase().contains(query);
-        if (matches) {
-          setState(() {
-            _vouchers.removeWhere((v) =>
-                v.id == newBill.id ||
-                v.voucherNumber.trim().toLowerCase() == newBill.voucherNumber.trim().toLowerCase());
-            _vouchers.insert(0, newBill);
-          });
-        }
+      if (newBill != null && mounted && _isRecentVoucher(newBill)) {
+        setState(() {
+          _allVouchers.removeWhere((v) =>
+              v.id == newBill.id ||
+              v.voucherNumber.trim().toLowerCase() == newBill.voucherNumber.trim().toLowerCase());
+          _allVouchers.insert(0, newBill);
+          _vouchers = _filterVouchers(_allVouchers);
+        });
       }
     };
     _api.latestTallyBillNotifier.addListener(_newBillSub!);
@@ -161,16 +184,11 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     _bgSyncSubscription = BackgroundSyncService().stream.listen((_) {
       if (!mounted) return;
       final fresh = OfflineManager().tallyVouchers
-          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isRecentVoucher(v))
           .toList();
-      final query = _searchController.text.trim().toLowerCase();
-      final filtered = query.isEmpty
-          ? fresh
-          : fresh.where((v) =>
-              v.voucherNumber.toLowerCase().contains(query) ||
-              v.partyName.toLowerCase().contains(query)).toList();
       setState(() {
-        _vouchers = filtered;
+        _allVouchers = fresh;
+        _vouchers = _filterVouchers(fresh);
         _loading = false;
       });
     });
@@ -204,17 +222,20 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   }
 
   Future<void> _loadData({bool showIndicator = true}) async {
+    final seq = ++_loadSeq;
+    final currentQuery = _searchController.text.trim();
     // 1. Instant 0ms render from RAM or persistent disk cache if available
     final localSource = (_api.cachedTallyVouchers != null && _api.cachedTallyVouchers!.isNotEmpty)
         ? _api.cachedTallyVouchers!
         : OfflineManager().tallyVouchers;
-    if (_vouchers.isEmpty && localSource.isNotEmpty) {
-      final cachedFiltered = localSource
-          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isTodayVoucher(v))
+    if (_allVouchers.isEmpty && localSource.isNotEmpty) {
+      final cachedAll = localSource
+          .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isRecentVoucher(v))
           .toList();
-      if (cachedFiltered.isNotEmpty) {
+      if (cachedAll.isNotEmpty) {
         setState(() {
-          _vouchers = cachedFiltered;
+          _allVouchers = cachedAll;
+          _vouchers = _filterVouchers(cachedAll, currentQuery);
           _loading = false;
         });
       }
@@ -226,12 +247,13 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     }
 
     try {
-      // 2. Fetch vouchers first and render IMMEDIATELY (< 100ms)
-      final today = _effectiveFromDate;
+      // 2. Fetch last 10 days pending vouchers first and render IMMEDIATELY
+      final fromDate = _effectiveFromDate;
+      final toDate = _effectiveToDate;
       final vouchersFuture = _api.getTallyVouchers(
-        query: _searchController.text.trim().isEmpty ? null : _searchController.text.trim(),
-        fromDate: today,
-        toDate: today,
+        query: currentQuery.isEmpty ? null : currentQuery,
+        fromDate: fromDate,
+        toDate: toDate,
         isProcessed: false,
         isCancelled: false,
         limit: 150,
@@ -245,24 +267,45 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
       }).catchError((_) {});
 
       final rawVouchers = await vouchersFuture;
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
 
       final strictlyFiltered = rawVouchers.where((v) {
-        if (v.isProcessed || v.isCancelled || v.isDeleted || !_isTodayVoucher(v)) return false;
+        if (v.isProcessed || v.isCancelled || v.isDeleted || !_isRecentVoucher(v)) return false;
         return true;
       }).toList();
 
       setState(() {
-        _vouchers = strictlyFiltered;
+        if (currentQuery.isEmpty) {
+          _allVouchers = strictlyFiltered;
+        }
+        _vouchers = _filterVouchers(strictlyFiltered);
         _loading = false;
         _errorMessage = null;
+        _offlineNotice = OfflineManager().isOnline
+            ? null
+            : 'Offline mode — showing already synced bills';
       });
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _errorMessage = e.toString().replaceAll('Exception:', '').trim();
-      });
+      if (!mounted || seq != _loadSeq) return;
+      final fallbackSource = _allVouchers.isNotEmpty ? _allVouchers : localSource;
+      if (fallbackSource.isNotEmpty) {
+        setState(() {
+          if (_allVouchers.isEmpty) {
+            _allVouchers = fallbackSource
+                .where((v) => !v.isProcessed && !v.isCancelled && !v.isDeleted && _isRecentVoucher(v))
+                .toList();
+          }
+          _vouchers = _filterVouchers(_allVouchers, currentQuery);
+          _loading = false;
+          _errorMessage = null;
+          _offlineNotice = 'Server unreachable — showing already synced bills';
+        });
+      } else {
+        setState(() {
+          _loading = false;
+          _errorMessage = e.toString().replaceAll('Exception:', '').trim();
+        });
+      }
     }
   }
 
@@ -272,11 +315,12 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     HapticFeedback.lightImpact();
 
     try {
-      final today = _effectiveFromDate;
+      final fromDate = _effectiveFromDate;
+      final toDate = _effectiveToDate;
       final res = await _api.triggerTallySync(
         forceFull: forceFull,
-        fromDate: forceFull ? today : null,
-        toDate: forceFull ? today : null,
+        fromDate: forceFull ? fromDate : null,
+        toDate: forceFull ? toDate : null,
       );
       if (!mounted) return;
       final msg = res['message'] ?? 'Tally synchronization completed!';
@@ -423,8 +467,16 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   }
 
   void _onSearchChanged(String val) {
+    // 0ms instant local filter by invoice number / party name + immediate clear button state
+    if (_allVouchers.isNotEmpty) {
+      setState(() {
+        _vouchers = _filterVouchers(_allVouchers, val);
+      });
+    } else {
+      setState(() {});
+    }
     _debounceTimer?.cancel();
-    _debounceTimer = Timer(const Duration(milliseconds: 350), () {
+    _debounceTimer = Timer(const Duration(milliseconds: 300), () {
       _loadData(showIndicator: false);
     });
   }
@@ -548,8 +600,36 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
             // Search Bar
             _buildSearchBar(),
 
-            // Filter Chips (Today vs All Pending)
+            // Filter Chips (Last 10 Days Pending)
             _buildFilterChips(),
+
+            if (_offlineNotice != null)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFFDE68A)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.cloud_off_rounded, size: 16, color: Color(0xFFD97706)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _offlineNotice!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
             // List of Sales Bills
             Expanded(
@@ -573,15 +653,24 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
         child: TextField(
           controller: _searchController,
           onChanged: _onSearchChanged,
+          textInputAction: TextInputAction.search,
+          onSubmitted: (_) {
+            _debounceTimer?.cancel();
+            _loadData(showIndicator: false);
+          },
           decoration: InputDecoration(
-            hintText: 'Search by invoice number or party name...',
+            hintText: 'Search by invoice number (e.g. GA/...) or party...',
             hintStyle: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
             prefixIcon: const Icon(Icons.search, size: 20, color: Color(0xFF64748B)),
             suffixIcon: _searchController.text.isNotEmpty
                 ? IconButton(
                     icon: const Icon(Icons.clear, size: 18),
                     onPressed: () {
+                      _debounceTimer?.cancel();
                       _searchController.clear();
+                      setState(() {
+                        _vouchers = _filterVouchers(_allVouchers, '');
+                      });
                       _loadData(showIndicator: false);
                     },
                   )
@@ -598,35 +687,8 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: const Color(0xFFEEF2FF),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFFC7D2FE)),
-            ),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.receipt_long_rounded,
-                  size: 14,
-                  color: Color(0xFF3C3489),
-                ),
-                SizedBox(width: 5),
-                Text(
-                  "Today's Pending Bills",
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFF3C3489),
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Spacer(),
           Text(
             '${_vouchers.length} pending',
             style: const TextStyle(

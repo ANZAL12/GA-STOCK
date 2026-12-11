@@ -94,7 +94,7 @@ class OfflineManager {
     return _tallyVouchers.where((v) {
       if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
       if (isLocallyProcessedVoucher(v)) return false;
-      return v.isForTodayOrSyncedToday();
+      return v.isWithinLastDays(10);
     }).toList();
   }
   int get pendingDispatchCount => _queuedDispatches.length;
@@ -298,7 +298,7 @@ class OfflineManager {
         } catch (_) {}
       }
 
-      // 7. Cached Tally sales vouchers (current day)
+      // 7. Cached Tally sales vouchers (last 10 days)
       final tvJson = prefs.getString('cache_tally_vouchers_json');
       if (tvJson != null) {
         try {
@@ -307,7 +307,7 @@ class OfflineManager {
               : _decodeJsonListIsolate(tvJson);
           _tallyVouchers = list
               .map((e) => TallySalesVoucher.fromJson(e))
-              .where((v) => v.isForTodayOrSyncedToday())
+              .where((v) => v.isWithinLastDays(10))
               .toList();
         } catch (_) {}
       }
@@ -514,7 +514,7 @@ class OfflineManager {
     _tallyVouchers = vouchers.where((v) {
       if (v.isProcessed || v.isCancelled || v.isDeleted) return false;
       if (isLocallyProcessedVoucher(v)) return false;
-      return v.isForTodayOrSyncedToday();
+      return v.isWithinLastDays(10);
     }).toList();
 
     try {
@@ -531,7 +531,7 @@ class OfflineManager {
       await removeTallyVoucherLocally(voucherId: voucher.id, billNumber: voucher.voucherNumber);
       return;
     }
-    if (voucher.createdAt != null && !voucher.isForTodayOrSyncedToday()) {
+    if (voucher.createdAt != null && !voucher.isWithinLastDays(10)) {
       return;
     }
     if (isLocallyProcessedVoucher(voucher)) return;
@@ -913,12 +913,13 @@ class OfflineManager {
         syncStatusNotifier.value = 'Data up to date';
         debugPrint('[OfflineManager] Snapshot successfully synced! Products: ${_products.length}, Categories: ${_categories.length}, Shops: ${_shops.length}, Serials: ${_serials.length}');
 
-        // Silently refresh today's pending Tally bills so they are cached on disk for offline scanning
+        // Silently refresh last 10 days of pending Tally bills so they are cached on disk for offline scanning
         try {
           final now = DateTime.now();
           final today = DateTime(now.year, now.month, now.day);
+          final fromDate = today.subtract(const Duration(days: 10));
           await api.getTallyVouchers(
-            fromDate: today,
+            fromDate: fromDate,
             toDate: today,
             isProcessed: false,
             isCancelled: false,

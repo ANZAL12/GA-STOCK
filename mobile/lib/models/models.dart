@@ -927,6 +927,16 @@ class TallySalesVoucher {
     return vRaw.isEmpty && (cDate == null || cDate.isEmpty);
   }
 
+  bool isWithinLastDays([int days = 10, DateTime? refDate]) {
+    final base = refDate ?? DateTime.now();
+    final endDt = DateTime(base.year, base.month, base.day);
+    final startDt = endDt.subtract(Duration(days: days));
+    final vRaw = voucherDate.trim();
+    final cDate = localCreatedDateStr;
+    if (vRaw.isEmpty && (cDate == null || cDate.isEmpty)) return true;
+    return matchesRangeOrSyncedInRange(_fmtYmd(startDt), _fmtYmd(endDt));
+  }
+
   bool matchesRangeOrSyncedInRange(String? fromStr, String? toStr) {
     if (fromStr == null && toStr == null) return true;
     bool inRange(String? dPart) {

@@ -599,7 +599,7 @@ class ApiService {
     } else if (type == 'tally_bill_created' && data is Map<String, dynamic>) {
       try {
         final voucher = TallySalesVoucher.fromJson(data);
-        final isEligible = voucher.createdAt == null || voucher.isForTodayOrSyncedToday();
+        final isEligible = voucher.createdAt == null || voucher.isWithinLastDays(10);
         if (isEligible) {
           latestTallyBillNotifier.value = voucher;
           if (!voucher.isProcessed && !voucher.isCancelled && !voucher.isDeleted) {
@@ -1866,6 +1866,10 @@ class ApiService {
         s.contains('handshake') ||
         s.contains('connection refused') ||
         s.contains('connection reset') ||
+        s.contains('connection abort') ||
+        s.contains('connection closed') ||
+        s.contains('software caused') ||
+        s.contains('broken pipe') ||
         s.contains('network is unreachable') ||
         s.contains('failed host lookup') ||
         s.contains('cannot reach server');
@@ -2053,6 +2057,20 @@ class ApiService {
         }
         return vouchers;
       } else {
+        if (res.statusCode >= 500) {
+          final cachedFallback = _filterCachedTallyVouchers(
+            query: query,
+            fromDate: fromDate,
+            toDate: toDate,
+            isProcessed: isProcessed,
+            isCancelled: isCancelled,
+            limit: limit,
+            offset: offset,
+          );
+          if (cachedFallback.isNotEmpty) {
+            return cachedFallback;
+          }
+        }
         String msg = 'Failed to fetch Tally sales vouchers';
         try {
           msg = jsonDecode(res.body)['detail'] ?? msg;
@@ -2072,6 +2090,18 @@ class ApiService {
           offset: offset,
         );
       }
+      final cachedFallback = _filterCachedTallyVouchers(
+        query: query,
+        fromDate: fromDate,
+        toDate: toDate,
+        isProcessed: isProcessed,
+        isCancelled: isCancelled,
+        limit: limit,
+        offset: offset,
+      );
+      if (cachedFallback.isNotEmpty) {
+        return cachedFallback;
+      }
       rethrow;
     }
   }
@@ -2090,6 +2120,9 @@ class ApiService {
         unawaited(OfflineManager().upsertTallyVoucher(fresh));
         return fresh;
       } else {
+        if (res.statusCode >= 500 && cachedLocal != null) {
+          return cachedLocal;
+        }
         String msg = 'Failed to fetch Tally voucher details';
         try {
           msg = jsonDecode(res.body)['detail'] ?? msg;
@@ -2099,6 +2132,9 @@ class ApiService {
     } catch (e) {
       if (_isConnectivityError(e) && cachedLocal != null) {
         OfflineManager().markOffline();
+        return cachedLocal;
+      }
+      if (cachedLocal != null) {
         return cachedLocal;
       }
       rethrow;

@@ -106,10 +106,10 @@ class HardwareScannerService {
     FocusManager.instance.primaryFocus?.unfocus();
     SystemChannels.textInput.invokeMethod('TextInput.hide');
 
-    // Only clear buffer if it is truly stale (> 1500ms).
-    // NEVER wipe an active scan in progress (< 1500ms) when a screen mounts!
+    // Only clear buffer if it is truly stale (> 3000ms).
+    // NEVER wipe an active scan in progress (< 3000ms) when a screen mounts!
     if (_lastKeystrokeTime != null &&
-        DateTime.now().difference(_lastKeystrokeTime!).inMilliseconds > 1500) {
+        DateTime.now().difference(_lastKeystrokeTime!).inMilliseconds > 3000) {
       clearBuffer();
     }
 
@@ -202,9 +202,9 @@ class HardwareScannerService {
       return true; // 100% swallowed: never pop screen or exit unexpectedly
     }
 
-    // 2. Discard stale partial buffer if gap between keystrokes exceeds 1500ms
+    // 2. Discard stale partial buffer if gap between keystrokes exceeds 3000ms
     if (_lastKeystrokeTime != null &&
-        now.difference(_lastKeystrokeTime!).inMilliseconds > 1500) {
+        now.difference(_lastKeystrokeTime!).inMilliseconds > 3000) {
       _buffer.clear();
     }
 
@@ -244,11 +244,11 @@ class HardwareScannerService {
 
       // Auto-assembly fallback:
       // Adaptive quiet window to accommodate Bluetooth HID / 2.4GHz cold-start wake-up jitter:
-      // When a scanner wakes from sleep (> 5s idle), 1500ms guarantees cold-start characters
-      // are never prematurely cut off. Once 4+ characters are received, 350ms ensures swift completion.
+      // Keep a generous 2000ms window across the entire cold burst so link negotiation pauses
+      // never split or drop characters on the first scan. Scanners with Enter still finish in 25ms.
       final bool isCold = _lastBurstEndTime == null ||
           now.difference(_lastBurstEndTime!).inMilliseconds > 5000;
-      final int delay = _buffer.length < 4 ? (isCold ? 1500 : 650) : 350;
+      final int delay = isCold ? 2000 : (_buffer.length < 6 ? 750 : 450);
       _scheduleBurstCompletion(delayMs: delay);
     }
 

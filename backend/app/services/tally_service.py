@@ -1161,6 +1161,23 @@ class TallyXmlParser:
 # ---------------------------------------------------------------------------
 
 class TallyHttpClient:
+    _unauthorized_endpoints: Dict[str, str] = {}
+
+    @classmethod
+    def mark_unauthorized(cls, url: str, reason: str) -> None:
+        cls._unauthorized_endpoints[url] = reason
+
+    @classmethod
+    def clear_unauthorized(cls, url: Optional[str] = None) -> None:
+        if url is None:
+            cls._unauthorized_endpoints.clear()
+        else:
+            cls._unauthorized_endpoints.pop(url, None)
+
+    @classmethod
+    def is_unauthorized_url(cls, url: str) -> Optional[str]:
+        return cls._unauthorized_endpoints.get(url)
+
     @staticmethod
     def get_url(host: str, port: int, tally_url: Optional[str] = None) -> str:
         if tally_url and tally_url.strip():
@@ -1177,10 +1194,18 @@ class TallyHttpClient:
     def _has_unauthorized_error(xml_text: str) -> bool:
         if not xml_text:
             return False
-        stripped = xml_text.strip().lower()
-        if stripped.startswith("unauthorized"):
+        lower = xml_text.lower()
+        if "unauthorized access" in lower:
             return True
-        return bool(re.search(r"<lineerror>[^<]*unauthorized", xml_text, re.IGNORECASE))
+        if xml_text.strip().lower().startswith("unauthorized"):
+            return True
+        return bool(
+            re.search(
+                r"<lineerror>[^<]*(?:unauthorized|access\s*denied|invalid\s*user|security)",
+                xml_text,
+                re.IGNORECASE,
+            )
+        )
 
     @classmethod
     async def post_xml(
@@ -1192,17 +1217,24 @@ class TallyHttpClient:
         timeout: float = 10.0,
     ) -> str:
         url = cls.get_url(host, port, tally_url)
+        unauth_reason = cls._unauthorized_endpoints.get(url)
+        if unauth_reason is not None:
+            raise PermissionError(unauth_reason)
+
         headers = {
             "Content-Type": "application/xml; charset=utf-8",
             "Accept": "application/xml",
         }
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, content=xml_payload.encode("utf-8"), headers=headers)
-            resp.raise_for_status()
-            if cls._has_unauthorized_error(resp.text):
-                raise PermissionError(
-                    "TallyPrime returned Unauthorized Access (no company logged in or security blocked)."
+            if resp.status_code in (401, 403) or cls._has_unauthorized_error(resp.text):
+                reason = (
+                    f"TallyPrime at {url} returned Unauthorized Access "
+                    "(company not logged in or security blocked). Fetching stopped until reconnected."
                 )
+                cls.mark_unauthorized(url, reason)
+                raise PermissionError(reason)
+            resp.raise_for_status()
             return resp.text
 
     @classmethod
@@ -1212,8 +1244,15 @@ class TallyHttpClient:
         port: int,
         tally_url: Optional[str] = None,
         timeout: float = 2.0,
+        allow_unauthorized_retry: bool = False,
     ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """Tests if Tally is online and extracts list of open companies."""
+        url = cls.get_url(host, port, tally_url)
+        if allow_unauthorized_retry:
+            cls.clear_unauthorized(url)
+        elif url in cls._unauthorized_endpoints:
+            return False, cls._unauthorized_endpoints[url], []
+
         try:
             req_xml = TallyXmlBuilder.build_company_collection_request()
             resp_xml = await cls.post_xml(host, port, req_xml, tally_url, timeout=timeout)
@@ -1222,10 +1261,8 @@ class TallyHttpClient:
         except PermissionError as pe:
             return False, str(pe), []
         except httpx.ConnectError:
-            url = cls.get_url(host, port, tally_url)
             return False, f"Cannot connect to Tally at {url}. Make sure TallyPrime is open with port {port} enabled.", []
         except httpx.TimeoutException:
-            url = cls.get_url(host, port, tally_url)
             return False, f"Connection to Tally timed out after {timeout}s at {url}.", []
         except Exception as e:
             return False, f"Tally connection error: {str(e)}", []
@@ -1235,11 +1272,18 @@ class TallyHttpClient:
         cls,
         endpoints: List[Tuple[str, int, Optional[str]]],
         timeout: float = 2.0,
+        allow_unauthorized_retry: bool = False,
     ) -> List[Tuple[str, int, Optional[str], bool, str, List[Dict[str, Any]]]]:
         """Probes multiple Tally endpoints concurrently and returns status + open companies for each."""
         async def _probe_one(ep: Tuple[str, int, Optional[str]]):
             h, p, u = ep
-            ok, msg, comps = await cls.test_connection(h, p, u, timeout=timeout)
+            ok, msg, comps = await cls.test_connection(
+                h,
+                p,
+                u,
+                timeout=timeout,
+                allow_unauthorized_retry=allow_unauthorized_retry,
+            )
             return (h, p, u, ok, msg, comps)
 
         return list(await asyncio.gather(*(_probe_one(ep) for ep in endpoints)))
@@ -1263,7 +1307,7 @@ class TallySyncService:
     _discovered_endpoints: List[Tuple[str, int, Optional[str]]] = []
     _last_discovery_at: float = 0.0
     _PROBE_CACHE_TTL_SEC: float = 60.0
-    _EMPTY_COMPANY_PROBE_TTL_SEC: float = 10.0
+    _EMPTY_COMPANY_PROBE_TTL_SEC: float = 60.0
     _ENDPOINT_ERROR_COOLDOWN_SEC: float = 30.0
     _FULL_ALTER_SWEEP_SEC: float = 120.0
 
@@ -1311,7 +1355,11 @@ class TallySyncService:
             if (now_ts - cls._cached_probe_at) < ttl:
                 return cached
 
-        probe_results = await TallyHttpClient.probe_endpoints(endpoints, timeout=timeout)
+        probe_results = await TallyHttpClient.probe_endpoints(
+            endpoints,
+            timeout=timeout,
+            allow_unauthorized_retry=force_probe,
+        )
         cls._cached_probe_results = probe_results
         cls._cached_probe_at = now_ts
         cls._log_probe_statuses(probe_results, force_log=force_probe)
@@ -1876,12 +1924,74 @@ class TallySyncService:
         cancelled = 0
         new_vouchers_to_broadcast = []
 
+        # Bulk-preload already-dispatched bill numbers and already-fetched vouchers
+        # so already-fetched or dispatched bills are strictly skipped without extra DB work.
+        dispatched_res = await db.execute(
+            select(func.lower(func.trim(OutwardBatch.bill_number))).where(
+                OutwardBatch.bill_number.is_not(None),
+                OutwardBatch.is_cancelled == False,
+            )
+        )
+        dispatched_bill_nums = {b for (b,) in dispatched_res.all() if b}
+
+        incoming_guids = {v.get("guid") for v in voucher_dicts if v.get("guid")}
+        incoming_vnums = {
+            (v.get("voucher_number") or "").strip().lower()
+            for v in voucher_dicts
+            if v.get("voucher_number")
+        }
+
+        existing_by_guid: Dict[str, TallySalesVoucher] = {}
+        existing_by_vnum_date: Dict[Tuple[str, Any], TallySalesVoucher] = {}
+        if incoming_guids or incoming_vnums:
+            conds = []
+            if incoming_guids:
+                conds.append(TallySalesVoucher.guid.in_(incoming_guids))
+            if incoming_vnums:
+                conds.append(func.lower(func.trim(TallySalesVoucher.voucher_number)).in_(incoming_vnums))
+            ex_res = await db.execute(select(TallySalesVoucher).where(or_(*conds)))
+            for ex in ex_res.scalars().all():
+                if ex.guid:
+                    existing_by_guid[ex.guid] = ex
+                if ex.voucher_number:
+                    existing_by_vnum_date[(ex.voucher_number.strip().lower(), ex.voucher_date)] = ex
+
         for v_data in voucher_dicts:
             guid = v_data["guid"]
             alter_id = v_data.get("alter_id")
             master_id = v_data.get("master_id")
             is_cancelled = v_data.get("is_cancelled", False)
             is_deleted = v_data.get("is_deleted", False)
+
+            v_date = v_data.get("voucher_date") or v_data.get("date")
+            if isinstance(v_date, str):
+                v_date = parse_tally_date(v_date)
+
+            vnum_norm = (v_data.get("voucher_number") or "").strip().lower()
+            existing_vch = existing_by_guid.get(guid)
+            if not existing_vch and vnum_norm and v_date is not None:
+                existing_vch = existing_by_vnum_date.get((vnum_norm, v_date))
+
+            # Always honor cancellations/deletions from Tally
+            if is_cancelled or is_deleted:
+                if existing_vch and not existing_vch.is_deleted:
+                    await db.delete(existing_vch)
+                cancelled += 1
+                await cls.cancel_outward_batches_for_bill(db, v_data.get("voucher_number"))
+                continue
+
+            # Skip already-fetched bills (pending, processed, or user-deleted in GA STOCK)
+            if existing_vch is not None:
+                if alter_id is not None and (existing_vch.alter_id is None or alter_id > existing_vch.alter_id):
+                    existing_vch.alter_id = alter_id
+                if vnum_norm and vnum_norm in dispatched_bill_nums and not existing_vch.is_processed:
+                    existing_vch.is_processed = True
+                    existing_vch.processed_at = existing_vch.processed_at or datetime.now()
+                continue
+
+            # Skip bills already dispatched in GA STOCK (e.g. via manual outward / quick dispatch)
+            if vnum_norm and vnum_norm in dispatched_bill_nums:
+                continue
 
             # Auto-match or auto-create Shop for party_name so shop details are already prepared
             party_name_clean = v_data.get("party_name", "").strip()
@@ -1958,129 +2068,8 @@ class TallySyncService:
                     if not shop.phone and v_data.get("phone"):
                         shop.phone = v_data.get("phone")
 
-            # Ensure voucher_date is python date object
-            v_date = v_data.get("voucher_date") or v_data.get("date")
-            if isinstance(v_date, str):
-                v_date = parse_tally_date(v_date)
-
-            # Check existing voucher by GUID
-            res = await db.execute(
-                select(TallySalesVoucher).where(TallySalesVoucher.guid == guid)
-            )
-            existing_vch = res.scalar_one_or_none()
-
-            if not existing_vch and v_data.get("voucher_number") and v_date is not None:
-                # Also honor user-deleted bills matching the same voucher number + date
-                # (e.g., if synced from a sibling Tally PC with a different GUID)
-                vnum_norm = v_data["voucher_number"].strip().lower()
-                del_res = await db.execute(
-                    select(TallySalesVoucher).where(
-                        TallySalesVoucher.is_deleted == True,
-                        func.lower(func.trim(TallySalesVoucher.voucher_number)) == vnum_norm,
-                        TallySalesVoucher.voucher_date == v_date,
-                    ).limit(1)
-                )
-                if del_res.scalar_one_or_none() is not None:
-                    continue
-
-            if existing_vch:
-                if existing_vch.is_deleted:
-                    # User / admin deleted this bill in GA STOCK; keep it deleted and never resurrect
-                    if alter_id is not None and (existing_vch.alter_id is None or alter_id > existing_vch.alter_id):
-                        existing_vch.alter_id = alter_id
-                    continue
-
-                # Cancellation status
-                if is_cancelled or is_deleted:
-                    # If cancelled in Tally, delete from DB immediately as requested
-                    await db.delete(existing_vch)
-                    cancelled += 1
-                    await cls.cancel_outward_batches_for_bill(db, v_data.get("voucher_number"))
-                    continue
-
-                if existing_vch.is_processed:
-                    # Already dispatched in GA STOCK; never overwrite items on an already-fulfilled bill
-                    if alter_id is not None and (existing_vch.alter_id is None or alter_id > existing_vch.alter_id):
-                        existing_vch.alter_id = alter_id
-                    continue
-
-                # Update existing pending record
-                existing_vch.voucher_number = v_data["voucher_number"]
-                existing_vch.voucher_date = v_date
-                existing_vch.party_name = v_data["party_name"]
-                existing_vch.party_ledger_name = v_data.get("party_ledger_name")
-                existing_vch.buyer_name = v_data.get("buyer_name")
-                existing_vch.address = v_data.get("address")
-                existing_vch.state_name = v_data.get("state_name")
-                if company_name:
-                    existing_vch.company_name = company_name
-
-                if alter_id is not None:
-                    existing_vch.alter_id = alter_id
-                if master_id is not None:
-                    existing_vch.master_id = master_id
-
-                existing_vch.is_cancelled = False
-                existing_vch.is_deleted = False
-
-                if v_data.get("notes"):
-                    existing_vch.notes = v_data["notes"]
-
-                # Replace items
-                existing_vch.items.clear()
-                for itm in v_data.get("items", []):
-                    clean_brand, clean_model = extract_clean_brand_and_model(itm["item_name"])
-                    item_name_clean = itm["item_name"].strip().lower()
-                    clean_model_lower = clean_model.strip().lower()
-
-                    matched_prod_id = (
-                        prod_lookup_by_name.get(item_name_clean)
-                        or prod_lookup_by_model.get(item_name_clean)
-                        or prod_lookup_by_model.get(clean_model_lower)
-                        or prod_lookup_by_name.get(clean_model_lower)
-                    )
-
-                    if not matched_prod_id:
-                        target_cat = await _resolve_target_cat(itm, clean_brand)
-
-                        auto_p = Product(
-                            name=itm["item_name"].strip(),
-                            brand=clean_brand,
-                            model=clean_model,
-                            category_id=target_cat.id,
-                            unit=itm.get("uom") or "piece",
-                            serial_number_required=True,
-                            is_active=True,
-                            source="TALLY",
-                        )
-                        db.add(auto_p)
-                        await db.flush()
-                        matched_prod_id = auto_p.id
-                        prod_lookup_by_name[item_name_clean] = matched_prod_id
-                        prod_lookup_by_model[clean_model_lower] = matched_prod_id
-                        prod_by_id[matched_prod_id] = auto_p
-
-                    new_itm = TallyVoucherItem(
-                        item_name=itm["item_name"],
-                        item_code=itm.get("item_code"),
-                        product_id=matched_prod_id,
-                        quantity=itm["quantity"],
-                        uom=itm.get("uom"),
-                        raw_qty_text=itm.get("raw_qty_text"),
-                        godown_name=itm.get("godown_name"),
-                        batch_name=itm.get("batch_name"),
-                        batch_details=itm.get("batch_details"),
-                    )
-                    existing_vch.items.append(new_itm)
-
-                updated += 1
-            else:
-                # Do not insert cancelled or deleted vouchers into DB
-                if is_cancelled or is_deleted:
-                    cancelled += 1
-                    await cls.cancel_outward_batches_for_bill(db, v_data.get("voucher_number"))
-                    continue
-
+            # Ensure voucher_date is python date object (already resolved above)
+            if True:
                 # Create new voucher
                 new_vch = TallySalesVoucher(
                     guid=guid,
@@ -2353,7 +2342,11 @@ class TallySyncService:
             }
 
         endpoints = cls.get_configured_endpoints(cfg)
-        probes = await TallyHttpClient.probe_endpoints(endpoints, timeout=3.0)
+        probes = await TallyHttpClient.probe_endpoints(
+            endpoints,
+            timeout=3.0,
+            allow_unauthorized_retry=True,
+        )
         reachable = [p for p in probes if p[3]]
         if not reachable:
             tried = ", ".join(TallyHttpClient.get_url(h, p, u) for h, p, u in endpoints)
@@ -2926,15 +2919,27 @@ class TallySyncService:
             await db.refresh(history)
 
         if not reachable:
-            tried = ", ".join(TallyHttpClient.get_url(h, p, u) for h, p, u in endpoints)
-            err_msg = f"All connection attempts failed (tried: {tried})"
-            if record_empty_history:
-                logger.error(f"[TallySync] Failed: {err_msg}")
+            unauth_msgs = [
+                p[4]
+                for p in probe_results
+                if TallyHttpClient.is_unauthorized_url(TallyHttpClient.get_url(p[0], p[1], p[2]))
+            ]
+            if unauth_msgs:
+                err_msg = unauth_msgs[0]
+                cfg.last_sync_status = "UNAUTHORIZED"
+                cfg.last_sync_message = err_msg
+                if record_empty_history:
+                    logger.warning(f"[TallySync] {err_msg}")
             else:
-                logger.debug(f"[TallySync] Tick connect status: {err_msg}")
+                tried = ", ".join(TallyHttpClient.get_url(h, p, u) for h, p, u in endpoints)
+                err_msg = f"All connection attempts failed (tried: {tried})"
+                if record_empty_history:
+                    logger.error(f"[TallySync] Failed: {err_msg}")
+                else:
+                    logger.debug(f"[TallySync] Tick connect status: {err_msg}")
+                cfg.last_sync_status = "FAILED"
+                cfg.last_sync_message = err_msg
 
-            cfg.last_sync_status = "FAILED"
-            cfg.last_sync_message = err_msg
             if history:
                 history.status = "FAILED"
                 history.completed_at = datetime.now()
@@ -2969,13 +2974,14 @@ class TallySyncService:
             is_single_target = len(reachable) == 1 and len(all_open_names) <= 1
 
             today = date.today()
+            lookback_from_date = today - timedelta(days=10)
             fy_start_year = today.year if today.month >= 4 else today.year - 1
             fy_start_date = date(fy_start_year, 4, 1)
             eff_to_date = to_date or today
 
-            # Unless force_full is explicitly requested, default sync range strictly to today
-            # to prevent dumping months of historical vouchers and lagging mobile devices or Tally
-            default_from_date = fy_start_date if force_full else today
+            # Unless force_full is explicitly requested, default sync range to last 10 days
+            # to capture recent pending bills without pulling historical fiscal-year archives
+            default_from_date = fy_start_date if force_full else lookback_from_date
 
             alter_cache_dirty = False
             for ep_idx, (ep_host, ep_port, ep_url, _, _, ep_companies) in enumerate(reachable):
@@ -3071,16 +3077,16 @@ class TallySyncService:
                         actual_max = await cls._fetch_company_max_alter_id(ep_host, ep_port, ep_url, comp)
                         if actual_max is not None and actual_max < alter_id:
                             logger.warning(
-                                f"[TallySync] Resetting stale AlterID for {alter_key} ({alter_id} -> {actual_max}) and resyncing today"
+                                f"[TallySync] Resetting stale AlterID for {alter_key} ({alter_id} -> {actual_max}) and resyncing last 10 days"
                             )
                             cls._endpoint_alter_ids[alter_key] = actual_max
                             alter_cache_dirty = True
                             alter_id = None
-                            req_from_date = today
+                            req_from_date = lookback_from_date
                             req_to_date = today
                             heal_req = TallyXmlBuilder.build_sales_vouchers_request(
                                 company_name=comp,
-                                from_date=today,
+                                from_date=lookback_from_date,
                                 to_date=today,
                                 alter_id=None,
                                 require_einvoice=require_einvoice,
@@ -3124,6 +3130,63 @@ class TallySyncService:
                             v for v in parsed_vouchers
                             if v.get("has_einvoice") or v.get("is_cancelled") or v.get("is_deleted")
                         ]
+
+                    # Filter out already-fetched and already-dispatched non-cancelled bills
+                    # before counting fetched_count or running process_vouchers
+                    if parsed_vouchers:
+                        disp_res = await db.execute(
+                            select(func.lower(func.trim(OutwardBatch.bill_number))).where(
+                                OutwardBatch.bill_number.is_not(None),
+                                OutwardBatch.is_cancelled == False,
+                            )
+                        )
+                        disp_nums = {b for (b,) in disp_res.all() if b}
+
+                        inc_guids = {v.get("guid") for v in parsed_vouchers if v.get("guid")}
+                        inc_vnums = {
+                            (v.get("voucher_number") or "").strip().lower()
+                            for v in parsed_vouchers
+                            if v.get("voucher_number")
+                        }
+                        known_guids: set[str] = set()
+                        known_vnum_dates: set[Tuple[str, Any]] = set()
+                        if inc_guids or inc_vnums:
+                            k_conds = []
+                            if inc_guids:
+                                k_conds.append(TallySalesVoucher.guid.in_(inc_guids))
+                            if inc_vnums:
+                                k_conds.append(func.lower(func.trim(TallySalesVoucher.voucher_number)).in_(inc_vnums))
+                            k_res = await db.execute(
+                                select(
+                                    TallySalesVoucher.guid,
+                                    TallySalesVoucher.voucher_number,
+                                    TallySalesVoucher.voucher_date,
+                                ).where(or_(*k_conds))
+                            )
+                            for g_val, vn_val, vd_val in k_res.all():
+                                if g_val:
+                                    known_guids.add(g_val)
+                                if vn_val:
+                                    known_vnum_dates.add((vn_val.strip().lower(), vd_val))
+
+                        unseen_or_cancelled: List[Dict[str, Any]] = []
+                        for pv in parsed_vouchers:
+                            if pv.get("is_cancelled") or pv.get("is_deleted"):
+                                unseen_or_cancelled.append(pv)
+                                continue
+                            pv_guid = pv.get("guid")
+                            pv_vnum = (pv.get("voucher_number") or "").strip().lower()
+                            pv_vdate = pv.get("voucher_date") or pv.get("date")
+                            if isinstance(pv_vdate, str):
+                                pv_vdate = parse_tally_date(pv_vdate)
+                            if pv_guid and pv_guid in known_guids:
+                                continue
+                            if pv_vnum and pv_vnum in disp_nums:
+                                continue
+                            if pv_vnum and pv_vdate is not None and (pv_vnum, pv_vdate) in known_vnum_dates:
+                                continue
+                            unseen_or_cancelled.append(pv)
+                        parsed_vouchers = unseen_or_cancelled
 
                     fetched_count += len(parsed_vouchers)
                     if parsed_vouchers:
@@ -3276,30 +3339,39 @@ class TallyBackgroundWorker:
                     any_instance_enabled = tally_settings.get("enable_tally_1", True) or tally_settings.get("enable_tally_2", True)
 
                     if master_enabled and any_instance_enabled:
-                        async with self._lock:
-                            self._is_syncing = True
-                            try:
-                                # 1. Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
-                                await TallySyncService.perform_sync(
-                                    session,
-                                    source="DIRECT_HTTP",
-                                    record_empty_history=False,
-                                )
+                        endpoints = TallySyncService.get_configured_endpoints(cfg)
+                        all_unauthorized = bool(endpoints) and all(
+                            TallyHttpClient.is_unauthorized_url(TallyHttpClient.get_url(h, p, u)) is not None
+                            for h, p, u in endpoints
+                        )
+                        if all_unauthorized:
+                            # Strictly stop background fetching while Tally reports Unauthorized Access
+                            sleep_time = 15
+                        else:
+                            async with self._lock:
+                                self._is_syncing = True
+                                try:
+                                    # 1. Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
+                                    await TallySyncService.perform_sync(
+                                        session,
+                                        source="DIRECT_HTTP",
+                                        record_empty_history=False,
+                                    )
 
-                                # 2. Live stock quantities calculation is relaxed to the configured interval (e.g. 1 hour / 5 hours)
-                                # or triggered manually, avoiding any continuous ClosingBalance strain on Tally Prime.
-                                now_ts = time.time()
-                                if (now_ts - self._last_stock_sync_at) >= stock_interval_sec:
-                                    try:
-                                        await TallySyncService.sync_stock_quantities_from_tally(session)
-                                        self._last_stock_sync_at = time.time()
-                                    except Exception as se:
-                                        logger.debug(f"[TallyWorker] Periodic stock qty sync tick: {se}")
-                            except Exception as e:
-                                logger.debug(f"[TallyWorker] Background sync tick: {e}")
-                            finally:
-                                self._is_syncing = False
-                        sleep_time = bill_poll_sec
+                                    # 2. Live stock quantities calculation is relaxed to the configured interval (e.g. 1 hour / 5 hours)
+                                    # or triggered manually, avoiding any continuous ClosingBalance strain on Tally Prime.
+                                    now_ts = time.time()
+                                    if (now_ts - self._last_stock_sync_at) >= stock_interval_sec:
+                                        try:
+                                            await TallySyncService.sync_stock_quantities_from_tally(session)
+                                            self._last_stock_sync_at = time.time()
+                                        except Exception as se:
+                                            logger.debug(f"[TallyWorker] Periodic stock qty sync tick: {se}")
+                                except Exception as e:
+                                    logger.debug(f"[TallyWorker] Background sync tick: {e}")
+                                finally:
+                                    self._is_syncing = False
+                            sleep_time = bill_poll_sec
                     else:
                         # Auto-sync stopped or all instances disabled: idle sleep without polling Tally
                         sleep_time = 15
@@ -3325,6 +3397,8 @@ class TallyBackgroundWorker:
         async with self._lock:
             self._is_syncing = True
             try:
+                TallyHttpClient.clear_unauthorized()
+                TallySyncService._cached_probe_results = None
                 TallySyncService._startup_today_reconciled_keys.clear()
                 async with AsyncSessionLocal() as session:
                     res = await TallySyncService.sync_masters_from_tally(
@@ -3350,6 +3424,8 @@ class TallyBackgroundWorker:
         async with self._lock:
             self._is_syncing = True
             try:
+                TallyHttpClient.clear_unauthorized()
+                TallySyncService._cached_probe_results = None
                 TallySyncService._startup_today_reconciled_keys.clear()
                 async with AsyncSessionLocal() as session:
                     history = await TallySyncService.perform_sync(

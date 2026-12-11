@@ -25,6 +25,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -548,14 +549,23 @@ class TallyBackgroundSyncService : Service() {
     private fun todayYmd(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
-    private fun isTodayOrSyncedToday(v: JSONObject, todayStr: String): Boolean {
+    private fun daysAgoYmd(days: Int): String {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, -days)
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+    }
+
+    private fun isWithinDateRangeOrSynced(v: JSONObject, fromStr: String, toStr: String): Boolean {
         val vDate = v.optString("voucher_date", "").trim()
-        if (vDate.length >= 10 && vDate.substring(0, 10) == todayStr) return true
+        if (vDate.length >= 10) {
+            val ymd = vDate.substring(0, 10)
+            if (ymd >= fromStr && ymd <= toStr) return true
+        }
 
         val cRaw = v.optString("created_at", "").trim()
         if (cRaw.isNotEmpty()) {
             val localDate = parseIsoToLocalYmd(cRaw)
-            if (localDate == todayStr) return true
+            if (localDate != null && localDate >= fromStr && localDate <= toStr) return true
         }
         return vDate.isEmpty() && cRaw.isEmpty()
     }
@@ -744,8 +754,9 @@ class TallyBackgroundSyncService : Service() {
 
     private fun syncVouchersFromBackend() {
         val today = todayYmd()
+        val fromDate = daysAgoYmd(10)
         val url = "${getBaseUrl()}/tally/sales-vouchers" +
-            "?limit=150&offset=0&from_date=$today&to_date=$today" +
+            "?limit=150&offset=0&from_date=$fromDate&to_date=$today" +
             "&is_processed=false&is_cancelled=false&include_synced_in_range=true"
 
         val body = executeAuthenticatedGet(url) ?: return
@@ -786,7 +797,7 @@ class TallyBackgroundSyncService : Service() {
                         (vNum.isNotEmpty() && processedKeys.contains(vNum))) {
                         continue
                     }
-                    if (!isTodayOrSyncedToday(v, today)) continue
+                    if (!isWithinDateRangeOrSynced(v, fromDate, today)) continue
                     filtered.put(v)
 
                     val key = vId.ifEmpty { vNum }

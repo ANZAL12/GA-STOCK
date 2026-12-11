@@ -85,7 +85,11 @@ async def get_tally_status(
 
     # Ultra-fast probe across configured Tally endpoints with 0.6s socket timeout
     endpoints = TallySyncService.get_configured_endpoints(cfg)
-    probes = await TallyHttpClient.probe_endpoints(endpoints, timeout=0.6)
+    probes = await TallyHttpClient.probe_endpoints(
+        endpoints,
+        timeout=0.6,
+        allow_unauthorized_retry=is_force,
+    )
     reachable = [p for p in probes if p[3]]
 
     is_connected = len(reachable) > 0
@@ -245,9 +249,9 @@ async def connect_tally(
     tally_url = req.tally_url if req.tally_url is not None else cfg.tally_url
     company = req.company_name if req.company_name is not None else cfg.company_name
 
-    # Test connectivity with the new parameters
+    # Test connectivity with the new parameters (explicit user retry clears unauthorized latch)
     is_connected, test_msg, companies = await TallyHttpClient.test_connection(
-        host, port, tally_url, timeout=4.0
+        host, port, tally_url, timeout=4.0, allow_unauthorized_retry=True
     )
 
     company_names = [c["name"] for c in companies]
@@ -290,7 +294,11 @@ async def list_companies(
     """Fetch available companies currently open across configured TallyPrime hosts."""
     cfg = await TallySyncService.get_or_create_config(db)
     endpoints = TallySyncService.get_configured_endpoints(cfg)
-    probes = await TallyHttpClient.probe_endpoints(endpoints, timeout=5.0)
+    probes = await TallyHttpClient.probe_endpoints(
+        endpoints,
+        timeout=5.0,
+        allow_unauthorized_retry=True,
+    )
     reachable = [p for p in probes if p[3]]
     if not reachable:
         tried = ", ".join(TallyHttpClient.get_url(h, p, u) for h, p, u in endpoints)

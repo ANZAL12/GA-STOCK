@@ -34,6 +34,7 @@ class MainActivity : FlutterActivity() {
     private var isVolumePressed = false
 
     private var isScannerEnabled = true
+    private var isNativeShiftDown = false
     private val scannerBuffer = StringBuilder()
     private var lastKeystrokeTime: Long = 0L
     private var lastBurstEndTime: Long = 0L
@@ -79,10 +80,9 @@ class MainActivity : FlutterActivity() {
                 }
                 "clearBuffer" -> {
                     clearScannerBuffer()
-                    val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
                     currentFocus?.let { view ->
+                        val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
                         imm?.hideSoftInputFromWindow(view.windowToken, 0)
-                        view.clearFocus()
                     }
                     result.success(true)
                 }
@@ -180,6 +180,7 @@ class MainActivity : FlutterActivity() {
         burstRunnable = null
         scannerBuffer.setLength(0)
         lastKeystrokeTime = 0L
+        isNativeShiftDown = false
     }
 
     private fun finalizeScannerBurst() {
@@ -187,6 +188,7 @@ class MainActivity : FlutterActivity() {
         burstRunnable = null
         lastKeystrokeTime = 0L
         lastBurstEndTime = System.currentTimeMillis()
+        isNativeShiftDown = false
 
         val raw = scannerBuffer.toString()
         scannerBuffer.setLength(0)
@@ -212,13 +214,14 @@ class MainActivity : FlutterActivity() {
 
     private fun determineQuietWindow(): Long {
         // Cold-start Bluetooth / 2.4GHz wake-up adaptive safety window:
-        // When a scanner wakes from idle/sleep (> 5s), the first 1-3 characters are followed by a
-        // longer radio link negotiation gap (up to 1200ms) before subsequent characters stream in.
-        // Using a 1500ms safety window guarantees cold bursts are NEVER cut off early!
+        // Keep a generous 2000ms window across the entire first/cold burst so radio
+        // link negotiation gaps never split or drop characters on the first scan.
+        // Scanners with an Enter terminator still finalize immediately in 25ms.
         val cold = lastBurstEndTime == 0L || (System.currentTimeMillis() - lastBurstEndTime > 5000L)
         return when {
-            scannerBuffer.length < 4 -> if (cold) 1500L else 650L
-            else -> 350L
+            cold -> 2000L
+            scannerBuffer.length < 6 -> 750L
+            else -> 450L
         }
     }
 
@@ -265,6 +268,10 @@ class MainActivity : FlutterActivity() {
 
         // Consume UP events for scanner keys so trailing events never reach UI
         if (event.action == KeyEvent.ACTION_UP) {
+            if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+                isNativeShiftDown = false
+                return true
+            }
             if (isPotentialScannerKey(event)) {
                 return true
             }
@@ -276,12 +283,13 @@ class MainActivity : FlutterActivity() {
             val characters = event.characters
             if (!characters.isNullOrEmpty()) {
                 val now = System.currentTimeMillis()
-                if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 1500) {
+                if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 3000) {
                     scannerBuffer.setLength(0)
                 }
                 lastKeystrokeTime = now
                 scannerBuffer.append(characters)
-                scheduleBurstCompletion(determineQuietWindow())
+                val hasTerminator = characters.contains('\n') || characters.contains('\r')
+                scheduleBurstCompletion(if (hasTerminator) 25L else determineQuietWindow())
                 return true
             }
         }
@@ -290,16 +298,20 @@ class MainActivity : FlutterActivity() {
             return super.dispatchKeyEvent(event)
         }
 
-        // Ensure soft keyboard doesn't capture or compose characters during hardware scan
-        if (isPotentialScannerKey(event)) {
+        // Hide soft keyboard once at the start of a burst without clearing FlutterView focus
+        // (clearing FlutterView focus mid-burst resets Android InputConnection on the first scan)
+        if (scannerBuffer.isEmpty() && isPotentialScannerKey(event)) {
             currentFocus?.let { view ->
                 val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
                 imm?.hideSoftInputFromWindow(view.windowToken, 0)
-                view.clearFocus()
             }
         }
 
-        // Ignore modifier-only keys (Shift, Ctrl, Alt, CapsLock, NumLock)
+        // Track and ignore modifier-only keys (Shift, Ctrl, Alt, CapsLock, NumLock)
+        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+            isNativeShiftDown = true
+            return true
+        }
         if (isModifierKey(keyCode)) {
             return true
         }
@@ -311,7 +323,7 @@ class MainActivity : FlutterActivity() {
         }
 
         val now = System.currentTimeMillis()
-        if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 1500) {
+        if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 3000) {
             scannerBuffer.setLength(0)
         }
 
@@ -420,34 +432,40 @@ class MainActivity : FlutterActivity() {
             KeyEvent.KEYCODE_NUMPAD_EQUALS -> return '='
         }
 
-        // 2. Direct Unicode with event's metaState (Shift, Alt, etc.)
-        val uWithMeta = event.getUnicodeChar(event.metaState)
+        val isShift = isNativeShiftDown || event.isShiftPressed || (event.metaState and KeyEvent.META_SHIFT_ON != 0)
+        val effectiveMeta = event.metaState or (if (isNativeShiftDown) KeyEvent.META_SHIFT_ON else 0)
+
+        // 2. Direct Unicode with effective metaState (Shift, Alt, etc.)
+        val uWithMeta = event.getUnicodeChar(effectiveMeta)
         if (uWithMeta in 32..126) {
             return uWithMeta.toChar()
         }
 
-        // 3. Direct Unicode without metaState
-        val uNoMeta = event.getUnicodeChar(0)
-        if (uNoMeta in 32..126) {
-            return uNoMeta.toChar()
+        // 3. Direct Unicode without metaState (only when Shift is not active)
+        if (!isShift) {
+            val uNoMeta = event.getUnicodeChar(0)
+            if (uNoMeta in 32..126) {
+                return uNoMeta.toChar()
+            }
         }
 
         // 4. KeyCharacterMap explicit lookup (with safety against primitive 0)
         val kcm = event.keyCharacterMap
         if (kcm != null) {
-            val k1 = kcm.get(keyCode, event.metaState)
+            val k1 = kcm.get(keyCode, effectiveMeta)
             if (k1 in 32..126) return k1.toChar()
-            val k0 = kcm.get(keyCode, 0)
-            if (k0 in 32..126) return k0.toChar()
+            if (!isShift) {
+                val k0 = kcm.get(keyCode, 0)
+                if (k0 in 32..126) return k0.toChar()
+            }
         }
 
-        // 5. Physical key code fallback for standard top-row digits 0-9
-        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+        // 5. Physical key code fallback for standard top-row digits 0-9 (only when Shift is not active)
+        if (!isShift && keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
             return ('0'.code + (keyCode - KeyEvent.KEYCODE_0)).toChar()
         }
 
         // 6. Physical key code fallback for standard letters A-Z
-        val isShift = event.isShiftPressed || (event.metaState and KeyEvent.META_SHIFT_ON != 0)
         if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
             val baseChar = ('A'.code + (keyCode - KeyEvent.KEYCODE_A)).toChar()
             return if (isShift) baseChar else baseChar.lowercaseChar()
