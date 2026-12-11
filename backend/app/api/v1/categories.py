@@ -87,6 +87,7 @@ async def create_category(
         name=clean_name,
         has_dual_serial=has_dual,
         is_active=True,
+        source="MANUAL",
     )
     db.add(category)
     await db.flush()

@@ -202,6 +202,44 @@ async def create_product(
     if not cat:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected category does not exist")
 
+    target_cat = cat
+    created_alt_cat: Optional[Category] = None
+    if req.has_dual_serial is not None and req.has_dual_serial != cat.has_dual_serial:
+        base_name = cat.name.strip()
+        if base_name.lower() == "general":
+            candidates = ["General"] if req.has_dual_serial else ["General Appliances"]
+        elif req.has_dual_serial:
+            candidates = [f"{base_name[:90]} (Dual)", f"{base_name[:95]} AC"]
+        else:
+            candidates = [f"{base_name[:88]} (Single)", f"{base_name[:85]} Appliances"]
+
+        existing_res = await db.execute(
+            select(Category).where(func.lower(Category.name).in_([c.lower() for c in candidates]))
+        )
+        existing_by_lower = {c.name.lower(): c for c in existing_res.scalars().all()}
+        alt_cat = next(
+            (existing_by_lower[c.lower()] for c in candidates if c.lower() in existing_by_lower and existing_by_lower[c.lower()].has_dual_serial == req.has_dual_serial),
+            None,
+        )
+        if alt_cat:
+            if not alt_cat.is_active:
+                alt_cat.is_active = True
+            target_cat = alt_cat
+        else:
+            chosen_name = next((c for c in candidates if c.lower() not in existing_by_lower), None)
+            if not chosen_name:
+                suffix = "Dual" if req.has_dual_serial else "Single"
+                chosen_name = f"{base_name[:80]} ({suffix} {str(uuid.uuid4())[:4]})"
+            created_alt_cat = Category(
+                name=chosen_name[:100],
+                has_dual_serial=req.has_dual_serial,
+                is_active=True,
+                source="SYSTEM",
+            )
+            db.add(created_alt_cat)
+            await db.flush()
+            target_cat = created_alt_cat
+
     # Verify SKU uniqueness if provided
     clean_sku = req.sku.strip() if req.sku else None
     if clean_sku:
@@ -214,7 +252,7 @@ async def create_product(
     product = Product(
         name=req.name.strip(),
         sku=clean_sku,
-        category_id=req.category_id,
+        category_id=target_cat.id,
         brand=req.brand.strip(),
         model=req.model.strip(),
         size_capacity=req.size_capacity.strip() if req.size_capacity else None,
@@ -225,6 +263,7 @@ async def create_product(
         current_stock_qty=opening_qty,
         has_had_inward=False,
         is_active=True,
+        source="MANUAL",
     )
     db.add(product)
     await db.flush()
@@ -239,6 +278,7 @@ async def create_product(
             "brand": product.brand,
             "model": product.model,
             "opening_stock_qty": product.opening_stock_qty,
+            "has_dual_serial": target_cat.has_dual_serial,
         },
     )
     db.add(audit)
@@ -246,9 +286,19 @@ async def create_product(
     await db.commit()
     await db.refresh(product)
 
+    if created_alt_cat:
+        await ws_manager.broadcast("category_created", {
+            "id": str(created_alt_cat.id),
+            "name": created_alt_cat.name,
+            "has_dual_serial": created_alt_cat.has_dual_serial,
+            "is_active": created_alt_cat.is_active,
+            "source": created_alt_cat.source,
+            "product_count": 1,
+        })
+
     resp = ProductResponse.model_validate(product)
-    resp.category_name = cat.name
-    resp.has_dual_serial = cat.has_dual_serial
+    resp.category_name = target_cat.name
+    resp.has_dual_serial = target_cat.has_dual_serial
 
     await ws_manager.broadcast("product_created", json.loads(resp.model_dump_json()))
     return resp
@@ -319,6 +369,7 @@ async def bulk_create_products(
             current_stock_qty=opening_qty,
             has_had_inward=False,
             is_active=True,
+            source="MANUAL",
         )
         db.add(product)
         new_products.append(product)

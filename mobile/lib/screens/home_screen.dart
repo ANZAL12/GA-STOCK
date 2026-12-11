@@ -21,6 +21,7 @@ import '../models/models.dart';
 import '../services/sound_service.dart';
 import '../widgets/brand_selection_dialog.dart';
 import '../widgets/flush_lag_button.dart';
+import '../widgets/add_product_dialog.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -79,6 +80,24 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _refreshQueueCount() async {
     final count = await _queue.queueCount();
     if (mounted) setState(() => _pendingQueueCount = count);
+  }
+
+  Future<void> _openAddModelDialog() async {
+    final created = await showAddProductDialog(context);
+    if (created == null || !mounted) return;
+    await _refreshQueueCount();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          created.id.startsWith('offline_')
+              ? 'Model "${created.name}" saved offline (will sync automatically)'
+              : 'Added model "${created.name}" to catalog',
+        ),
+        backgroundColor: const Color(0xFF059669),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   void _handleLogout() async {
@@ -229,6 +248,16 @@ class _HomeScreenState extends State<HomeScreen> {
           MaterialPageRoute(builder: (_) => const GodownReportPrintScreen()),
         );
       },
+    );
+
+    final cardAddModel = _buildActionCard(
+      isTablet: isTablet,
+      title: 'Add Product Model',
+      icon: Icons.post_add_rounded,
+      iconColor: const Color(0xFF4F46E5),
+      iconBg: const Color(0xFFEEF2FF),
+      badgeText: 'Catalog',
+      onTap: _openAddModelDialog,
     );
 
     Widget? cardQueue;
@@ -406,72 +435,45 @@ class _HomeScreenState extends State<HomeScreen> {
                 SizedBox(height: isTablet ? 16 : 12),
 
                 // Responsive layout: 2-column grid on tablets, stacked single column on phones
-                if (isTablet) ...[
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: cardInward),
-                        const SizedBox(width: 20),
-                        Expanded(child: cardOutward),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: cardQuickScan),
-                        const SizedBox(width: 20),
-                        Expanded(child: cardTrace),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: cardTallyBills),
-                        const SizedBox(width: 20),
-                        Expanded(child: cardPrint),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: cardReportPrint),
-                        const SizedBox(width: 20),
-                        if (cardQueue != null)
-                          Expanded(child: cardQueue)
-                        else
-                          const Expanded(child: SizedBox()),
-                      ],
-                    ),
-                  ),
-                ] else ...[
-                  cardInward,
-                  const SizedBox(height: 14),
-                  cardOutward,
-                  const SizedBox(height: 14),
-                  cardQuickScan,
-                  const SizedBox(height: 14),
-                  cardTrace,
-                  const SizedBox(height: 14),
-                  cardTallyBills,
-                  const SizedBox(height: 14),
-                  cardPrint,
-                  const SizedBox(height: 14),
-                  cardReportPrint,
-                  if (cardQueue != null) ...[
-                    const SizedBox(height: 14),
-                    cardQueue,
-                  ],
-                ],
+                ...() {
+                  final cards = <Widget>[
+                    cardInward,
+                    cardOutward,
+                    cardQuickScan,
+                    cardTrace,
+                    cardTallyBills,
+                    cardPrint,
+                    cardReportPrint,
+                    cardAddModel,
+                    ?cardQueue,
+                  ];
+                  if (isTablet) {
+                    final rows = <Widget>[];
+                    for (int i = 0; i < cards.length; i += 2) {
+                      if (i > 0) rows.add(const SizedBox(height: 20));
+                      final hasSecond = i + 1 < cards.length;
+                      rows.add(
+                        IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: cards[i]),
+                              const SizedBox(width: 20),
+                              Expanded(child: hasSecond ? cards[i + 1] : const SizedBox()),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                    return rows;
+                  }
+                  return <Widget>[
+                    for (int i = 0; i < cards.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 14),
+                      cards[i],
+                    ],
+                  ];
+                }(),
               ],
             ),
           ),

@@ -2413,6 +2413,7 @@ class TallySyncService:
                 del_res = await db.execute(
                     delete(Product).where(
                         Product.source == "TALLY",
+                        Product.tally_guid.is_not(None),
                         Product.id.not_in(all_synced_product_ids),
                         Product.id.not_in(used_pids),
                     )
@@ -2425,6 +2426,7 @@ class TallySyncService:
                 del_cat_res = await db.execute(
                     delete(Category).where(
                         Category.source == "TALLY",
+                        Category.tally_guid.is_not(None),
                         Category.id.not_in(select(distinct(Product.category_id))),
                     )
                 )

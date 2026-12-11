@@ -1572,41 +1572,43 @@ class _VoucherDetailDialogState extends State<_VoucherDetailDialog> {
                         color: Color(0xFF0F172A),
                       ),
                     ),
-                    const SizedBox(height: 3),
-                    Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: itm.hasDualSerial ? const Color(0xFFFAF5FF) : const Color(0xFFF1F5F9),
-                            borderRadius: BorderRadius.circular(5),
-                            border: Border.all(
-                              color: itm.hasDualSerial ? const Color(0xFFE9D5FF) : const Color(0xFFE2E8F0),
-                              width: 0.8,
+                    if (itm.hasDualSerial) ...[
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFAF5FF),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: const Color(0xFFE9D5FF),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.call_split_rounded,
+                                  size: 10.5,
+                                  color: Color(0xFF7E22CE),
+                                ),
+                                SizedBox(width: 3),
+                                Text(
+                                  'Dual Unit (Indoor + Outdoor)',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF7E22CE),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                itm.hasDualSerial ? Icons.call_split_rounded : Icons.check_circle_outline_rounded,
-                                size: 10.5,
-                                color: itm.hasDualSerial ? const Color(0xFF7E22CE) : const Color(0xFF475569),
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                itm.hasDualSerial ? 'Dual Unit (Indoor + Outdoor)' : 'Single Unit',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: itm.hasDualSerial ? const Color(0xFF7E22CE) : const Color(0xFF475569),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),

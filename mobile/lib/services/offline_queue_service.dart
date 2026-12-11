@@ -48,6 +48,7 @@ class QueuedProduct {
   final bool serialNumberRequired;
   final String? description;
   final int openingStockQty;
+  final bool? hasDualSerial;
   final DateTime createdAt;
 
   QueuedProduct({
@@ -63,6 +64,7 @@ class QueuedProduct {
     this.serialNumberRequired = true,
     this.description,
     this.openingStockQty = 0,
+    this.hasDualSerial,
     required this.createdAt,
   });
 
@@ -79,6 +81,7 @@ class QueuedProduct {
     'serial_number_required': serialNumberRequired,
     'description': description,
     'opening_stock_qty': openingStockQty,
+    if (hasDualSerial != null) 'has_dual_serial': hasDualSerial,
     'created_at': createdAt.toIso8601String(),
   };
 
@@ -95,6 +98,7 @@ class QueuedProduct {
     serialNumberRequired: json['serial_number_required'] ?? true,
     description: json['description'],
     openingStockQty: json['opening_stock_qty'] ?? 0,
+    hasDualSerial: json['has_dual_serial'] as bool?,
     createdAt: DateTime.tryParse(json['created_at'] ?? '') ?? DateTime.now(),
   );
 }
@@ -753,6 +757,7 @@ class OfflineQueueService {
             serialNumberRequired: p.serialNumberRequired,
             description: p.description,
             openingStockQty: p.openingStockQty,
+            hasDualSerial: p.hasDualSerial,
             allowOfflineFallback: false,
           );
           serverProds.add(realProduct);
@@ -817,6 +822,7 @@ class OfflineQueueService {
                   model: model,
                   categoryId: effectiveCatId,
                   name: name,
+                  hasDualSerial: localProd?.hasDualSerial,
                   allowOfflineFallback: false,
                 );
                 serverProds.add(realProd);

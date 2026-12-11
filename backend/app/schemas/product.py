@@ -15,6 +15,7 @@ class ProductCreate(BaseModel):
     serial_number_required: bool = True
     description: Optional[str] = None
     opening_stock_qty: int = Field(0, ge=0)
+    has_dual_serial: Optional[bool] = None
 
 
 class BulkProductCreate(BaseModel):

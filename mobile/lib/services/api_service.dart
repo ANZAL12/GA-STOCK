@@ -1012,6 +1012,7 @@ class ApiService {
     bool serialNumberRequired = true,
     String? description,
     int openingStockQty = 0,
+    bool? hasDualSerial,
     bool allowOfflineFallback = true,
   }) async {
     final cleanBrand = brand.trim().toUpperCase();
@@ -1031,6 +1032,7 @@ class ApiService {
       'serial_number_required': serialNumberRequired,
       if (description != null && description.trim().isNotEmpty) 'description': description.trim(),
       'opening_stock_qty': openingStockQty,
+      'has_dual_serial': ?hasDualSerial,
     };
 
     // If device is offline or category is an offline-created category, create offline directly
@@ -1046,6 +1048,7 @@ class ApiService {
         serialNumberRequired: serialNumberRequired,
         description: description,
         openingStockQty: openingStockQty,
+        hasDualSerial: hasDualSerial,
       );
     }
 
@@ -1060,6 +1063,9 @@ class ApiService {
         final newProd = Product.fromJson(data);
         updateCachedProduct(newProd);
         OfflineManager().updateProduct(newProd);
+        if (newProd.categoryId != categoryId) {
+          _cachedCategories = null;
+        }
         return newProd;
       }
 
@@ -1088,6 +1094,7 @@ class ApiService {
           serialNumberRequired: serialNumberRequired,
           description: description,
           openingStockQty: openingStockQty,
+          hasDualSerial: hasDualSerial,
         );
       }
       rethrow;
@@ -1105,6 +1112,7 @@ class ApiService {
     bool serialNumberRequired = true,
     String? description,
     int openingStockQty = 0,
+    bool? hasDualSerial,
   }) async {
     final tempId = 'offline_prod_${const Uuid().v4()}';
     final cat = OfflineManager().getCategoryById(categoryId) ??
@@ -1116,7 +1124,7 @@ class ApiService {
       sku: sku,
       categoryId: categoryId,
       categoryName: cat?.name ?? 'General',
-      hasDualSerial: cat?.hasDualSerial ?? false,
+      hasDualSerial: hasDualSerial ?? cat?.hasDualSerial ?? false,
       brand: brand.trim().toUpperCase(),
       model: model.trim().toUpperCase(),
       sizeCapacity: sizeCapacity,
@@ -1142,6 +1150,7 @@ class ApiService {
       serialNumberRequired: serialNumberRequired,
       description: description,
       openingStockQty: openingStockQty,
+      hasDualSerial: hasDualSerial,
       createdAt: DateTime.now(),
     ));
 

@@ -203,6 +203,7 @@ export const StockPage: React.FC = () => {
   const [deletingSerialId, setDeletingSerialId] = useState<string | null>(null);
   const [serialActionMsg, setSerialActionMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [copiedSerial, setCopiedSerial] = useState<string | null>(null);
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
   const [serialCurrentPage, setSerialCurrentPage] = useState(1);
   const SERIALS_PER_PAGE = 50;
 
@@ -273,10 +274,37 @@ export const StockPage: React.FC = () => {
     }
   };
 
+  const copyTextToClipboard = async (text: string) => {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Fallback below for non-HTTPS contexts
+      }
+    }
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    document.execCommand("copy");
+    document.body.removeChild(textarea);
+  };
+
   const handleCopySerial = (serial: string) => {
-    navigator.clipboard.writeText(serial);
+    void copyTextToClipboard(serial);
     setCopiedSerial(serial);
     setTimeout(() => setCopiedSerial(null), 2000);
+  };
+
+  const handleCopyModel = (e: React.MouseEvent, productId: string, modelText: string) => {
+    e.stopPropagation();
+    void copyTextToClipboard(modelText);
+    setCopiedModelId(productId);
+    setTimeout(() => setCopiedModelId((prev) => (prev === productId ? null : prev)), 2000);
   };
 
   // Setting for Serial Import
@@ -1034,20 +1062,38 @@ export const StockPage: React.FC = () => {
                 </span>
               </div>
 
-              <div>
-                <h3 className={`font-bold text-base tracking-tight leading-snug group-hover:text-indigo-900 transition-colors ${
-                  p.is_active ? "text-slate-900" : "text-slate-700"
-                }`}>
-                  {p.model.toLowerCase().startsWith(p.brand.toLowerCase()) ? p.model : `${p.brand} ${p.model}`}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Model: <span className="font-medium text-slate-700">
-                    {p.model.toLowerCase().startsWith(p.brand.toLowerCase())
-                      ? p.model.slice(p.brand.length).replace(/^[:\s\-]+/, "") || p.model
-                      : p.model}
-                  </span>
-                </p>
-              </div>
+              {(() => {
+                const displayModel = p.model.toLowerCase().startsWith(p.brand.toLowerCase())
+                  ? p.model.slice(p.brand.length).replace(/^[:\s\-]+/, "") || p.model
+                  : p.model;
+                return (
+                  <div>
+                    <h3 className={`font-bold text-base tracking-tight leading-snug group-hover:text-indigo-900 transition-colors ${
+                      p.is_active ? "text-slate-900" : "text-slate-700"
+                    }`}>
+                      {p.model.toLowerCase().startsWith(p.brand.toLowerCase()) ? p.model : `${p.brand} ${p.model}`}
+                    </h3>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <p className="text-xs text-slate-500">
+                        Model: <span className="font-medium text-slate-700">{displayModel}</span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={(e) => handleCopyModel(e, p.id, displayModel)}
+                        className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
+                        title={copiedModelId === p.id ? "Copied!" : "Copy Model"}
+                        aria-label={`Copy model ${displayModel}`}
+                      >
+                        {copiedModelId === p.id ? (
+                          <Check size={12} className="text-emerald-600" />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {p.description && (
                 <p className="text-xs text-slate-600 line-clamp-2 pt-1 font-normal">
