@@ -556,10 +556,8 @@ class TallyXmlBuilder:
         <TDLMESSAGE>
           <COLLECTION NAME="StockItemsCollection">
             <TYPE>StockItem</TYPE>
-            <FETCH>Name, Parent, Guid, PartNo, MailingName, BaseUnits, Description, ClosingBalance</FETCH>
-            <FILTER>ActiveIn2026</FILTER>
+            <FETCH>Name, Parent, Guid, PartNo, MailingName, BaseUnits, Description</FETCH>
           </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="ActiveIn2026">NOT $$IsEmpty:$ClosingBalance</SYSTEM>
         </TDLMESSAGE>
       </TDL>
     </DESC>
