@@ -27,3 +27,4 @@ class CategoryResponse(BaseModel):
     source: str = "TALLY"
     created_at: datetime
     product_count: int = 0
+    deactivated_product_count: int = 0

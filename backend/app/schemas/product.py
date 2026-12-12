@@ -85,6 +85,15 @@ class ProductResponse(BaseModel):
         return f"{self.current_stock_qty} in stock"
 
 
+class PaginatedProductResponse(BaseModel):
+    items: list[ProductResponse]
+    total: int
+    limit: int
+    offset: int
+    active_count: int = 0
+    deactivated_count: int = 0
+
+
 class BulkProductCreateResponse(BaseModel):
     created_count: int
     skipped_count: int

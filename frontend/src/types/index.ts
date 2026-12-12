@@ -29,6 +29,16 @@ export interface Category {
   source?: string;
   created_at: string;
   product_count: number;
+  deactivated_product_count?: number;
+}
+
+export interface PaginatedProductResponse {
+  items: Product[];
+  total: number;
+  limit: number;
+  offset: number;
+  active_count: number;
+  deactivated_count: number;
 }
 
 export interface Product {

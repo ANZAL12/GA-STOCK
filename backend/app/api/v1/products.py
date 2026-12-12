@@ -1,4 +1,5 @@
 from typing import Annotated, Optional
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -23,6 +24,7 @@ from app.schemas.product import (
     ProductCreate,
     BulkProductCreate,
     BulkProductCreateResponse,
+    PaginatedProductResponse,
     ProductResponse,
     ProductUpdate,
     ProductSerialItem,
@@ -69,6 +71,42 @@ def _build_product_response(
     return resp
 
 
+def _apply_product_filters(
+    query,
+    *,
+    is_active: Optional[bool],
+    category_id: Optional[uuid.UUID],
+    q: Optional[str],
+):
+    """Apply active status, category, and multi-token search filters to a Product+Category query."""
+    if is_active is not None:
+        query = query.where(Product.is_active == is_active)
+
+    if category_id:
+        query = query.where(Product.category_id == category_id)
+
+    if q and q.strip():
+        tokens = [t.strip().lower() for t in q.strip().split() if t.strip()]
+        for token in tokens:
+            t_term = f"%{token}%"
+            conditions = [
+                Product.name.ilike(t_term),
+                Product.brand.ilike(t_term),
+                Product.model.ilike(t_term),
+                Product.sku.ilike(t_term),
+                Product.tally_part_number.ilike(t_term),
+                Product.description.ilike(t_term),
+                Category.name.ilike(t_term),
+            ]
+            norm_token = re.sub(r"[^a-z0-9]", "", token)
+            if norm_token and norm_token != token:
+                norm_term = f"%{norm_token}%"
+                conditions.append(func.regexp_replace(Product.model, "[^a-zA-Z0-9]", "", "g").ilike(norm_term))
+                conditions.append(func.regexp_replace(Product.name, "[^a-zA-Z0-9]", "", "g").ilike(norm_term))
+            query = query.where(or_(*conditions))
+    return query
+
+
 @router.get("", response_model=list[ProductResponse])
 async def list_products(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -90,35 +128,18 @@ async def list_products(
     if current_user.role != UserRole.admin and is_active is None:
         is_active = True
 
-    query = (
+    query = _apply_product_filters(
         select(
             Product,
             Category.name.label("category_name"),
             Category.has_dual_serial.label("has_dual_serial"),
         )
         .join(Category, Product.category_id == Category.id)
-        .order_by(Product.name.asc())
+        .order_by(Product.name.asc()),
+        is_active=is_active,
+        category_id=category_id,
+        q=q,
     )
-
-    if is_active is not None:
-        query = query.where(Product.is_active == is_active)
-
-    if category_id:
-        query = query.where(Product.category_id == category_id)
-
-    if q and q.strip():
-        tokens = [t.strip().lower() for t in q.strip().split() if t.strip()]
-        for token in tokens:
-            t_term = f"%{token}%"
-            query = query.where(
-                or_(
-                    Product.name.ilike(t_term),
-                    Product.brand.ilike(t_term),
-                    Product.model.ilike(t_term),
-                    Product.sku.ilike(t_term),
-                    Category.name.ilike(t_term),
-                )
-            )
 
     result = await db.execute(query)
     rows = result.all()
@@ -128,6 +149,69 @@ async def list_products(
         _build_product_response(prod, cat_name, bool(has_dual), dispatched_map.get(prod.id, 0))
         for prod, cat_name, has_dual in rows
     ]
+
+
+@router.get("/paginated", response_model=PaginatedProductResponse)
+async def list_products_paginated(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    q: Optional[str] = Query(None, description="Search query across name, brand, model, SKU"),
+    category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
+    is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    limit: int = Query(48, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> PaginatedProductResponse:
+    """Paginated product catalog endpoint for fast Stock page loading across thousands of models."""
+    if current_user.role != UserRole.admin and is_active is None:
+        is_active = True
+
+    counts_res = await db.execute(
+        select(Product.is_active, func.count(Product.id)).group_by(Product.is_active)
+    )
+    active_count = 0
+    deactivated_count = 0
+    for flag, cnt in counts_res.all():
+        if flag:
+            active_count = int(cnt or 0)
+        else:
+            deactivated_count = int(cnt or 0)
+
+    count_query = _apply_product_filters(
+        select(func.count(Product.id)).join(Category, Product.category_id == Category.id),
+        is_active=is_active,
+        category_id=category_id,
+        q=q,
+    )
+    total = int((await db.execute(count_query)).scalar_one() or 0)
+
+    data_query = _apply_product_filters(
+        select(
+            Product,
+            Category.name.label("category_name"),
+            Category.has_dual_serial.label("has_dual_serial"),
+        )
+        .join(Category, Product.category_id == Category.id)
+        .order_by(Product.name.asc()),
+        is_active=is_active,
+        category_id=category_id,
+        q=q,
+    ).limit(limit).offset(offset)
+
+    rows = (await db.execute(data_query)).all()
+    dispatched_map = await _get_dispatched_counts_map(db, [prod.id for prod, _, _ in rows])
+    items = [
+        _build_product_response(prod, cat_name, bool(has_dual), dispatched_map.get(prod.id, 0))
+        for prod, cat_name, has_dual in rows
+    ]
+
+    return PaginatedProductResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        active_count=active_count,
+        deactivated_count=deactivated_count,
+    )
 
 
 @router.get("/brands", response_model=list[str])

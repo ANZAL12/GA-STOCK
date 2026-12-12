@@ -4,7 +4,7 @@ import { apiRequest } from "../api/client";
 import { apiCache } from "../api/cache";
 import { useWebSocket } from "../api/useWebSocket";
 import { useAuth } from "../context/AuthContext";
-import type { Product, Category, ProductSerialItem, ExcelSerialImportRequest, ExcelSerialImportResponse } from "../types";
+import type { Product, Category, PaginatedProductResponse, ProductSerialItem, ExcelSerialImportRequest, ExcelSerialImportResponse } from "../types";
 
 import { Modal } from "../components/Modal";
 import { 
@@ -26,23 +26,41 @@ import {
   UploadCloud,
   CheckCircle2,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight
 } from "lucide-react";
 
 export const StockPage: React.FC = () => {
   const { isAdmin } = useAuth();
-  const [products, setProducts] = useState<Product[]>(() => apiCache.get<Product[]>("/products") || []);
+  const pageSize = 48;
+  const initialCacheKey = `/products/paginated?is_active=true&limit=${pageSize}&offset=0`;
+  const initialCachedPage = apiCache.get<PaginatedProductResponse>(initialCacheKey);
+
+  const [products, setProducts] = useState<Product[]>(() => initialCachedPage?.items || []);
   const [categories, setCategories] = useState<Category[]>(() => apiCache.get<Category[]>("/categories") || []);
+  const [existingBrands, setExistingBrands] = useState<string[]>(() => apiCache.get<string[]>("/products/brands") || []);
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [showEmptyCategories] = useState<boolean>(() => {
     return localStorage.getItem("feature_show_empty_categories") === "true";
   });
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState<"active" | "deactivated">("active");
-  const [loading, setLoading] = useState(() => !apiCache.hasValid("/products") || !apiCache.hasValid("/categories"));
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [jumpPageInput, setJumpPageInput] = useState<string>("");
+  const [totalCounts, setTotalCounts] = useState(() => ({
+    total: initialCachedPage?.total ?? 0,
+    active: initialCachedPage?.active_count ?? 0,
+    deactivated: initialCachedPage?.deactivated_count ?? 0,
+  }));
+  const [loading, setLoading] = useState(() => !initialCachedPage || !apiCache.hasValid("/categories"));
   const [pullingTally, setPullingTally] = useState(false);
   const [tallyNotice, setTallyNotice] = useState<string | null>(null);
   const [tallyError, setTallyError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
+  const gridTopRef = useRef<HTMLDivElement | null>(null);
+  const isPageChangingRef = useRef(false);
 
   // Modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -85,12 +103,7 @@ export const StockPage: React.FC = () => {
     return Array.from(new Set(lines));
   }, [bulkText]);
 
-  // Unique list of existing brands for quick selection
-  const existingBrands = React.useMemo(() => {
-    const list = Array.from(new Set(products.map((p) => p.brand.trim()).filter(Boolean)));
-    list.sort((a, b) => a.localeCompare(b));
-    return list;
-  }, [products]);
+  // Parsed bulk model numbers come from bulkText; existingBrands comes from /products/brands
 
   // Excel File Parser state
   const [excelFileName, setExcelFileName] = useState<string | null>(null);
@@ -463,20 +476,80 @@ export const StockPage: React.FC = () => {
     }
   };
 
-  const fetchStock = async (force = false) => {
+  const fetchMeta = async (force = false) => {
     try {
-      const [prods, cats] = await Promise.all([
-        apiRequest<Product[]>("/products", { forceRefresh: force }),
+      const [cats, brands] = await Promise.all([
         apiRequest<Category[]>("/categories", { forceRefresh: force }),
+        apiRequest<string[]>("/products/brands", { forceRefresh: force }).catch(() => [] as string[]),
       ]);
-      setProducts(prods);
       setCategories(cats);
+      if (brands.length > 0) {
+        setExistingBrands(brands);
+      }
     } catch (e) {
       console.error(e);
-    } finally {
-      setLoading(false);
     }
   };
+
+  const fetchProductsPage = async (
+    page = currentPage,
+    status = filterStatus,
+    query = debouncedSearch,
+    catId = selectedCategory,
+    force = false
+  ) => {
+    const seq = ++fetchSeqRef.current;
+    const params = new URLSearchParams();
+    const activeFlag = isAdmin ? status === "active" : true;
+    params.append("is_active", String(activeFlag));
+    if (catId && catId !== "all") params.append("category_id", catId);
+    if (query.trim()) params.append("q", query.trim());
+    params.append("limit", String(pageSize));
+    params.append("offset", String((page - 1) * pageSize));
+
+    const endpoint = `/products/paginated?${params.toString()}`;
+    const hasCached = !force && apiCache.hasValid(endpoint);
+    if (!hasCached) {
+      setLoading(true);
+    }
+
+    try {
+      const res = await apiRequest<PaginatedProductResponse>(endpoint, { forceRefresh: force });
+      if (seq !== fetchSeqRef.current) return;
+
+      const nextTotal = res.total || 0;
+      const nextTotalPages = Math.max(1, Math.ceil(nextTotal / pageSize));
+      if (page > nextTotalPages) {
+        setCurrentPage(nextTotalPages);
+        return;
+      }
+
+      setProducts(res.items || []);
+      setTotalCounts({
+        total: nextTotal,
+        active: res.active_count ?? 0,
+        deactivated: res.deactivated_count ?? 0,
+      });
+    } catch (e) {
+      if (seq === fetchSeqRef.current) {
+        console.error(e);
+      }
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const fetchStock = async (force = false) => {
+    await Promise.all([
+      fetchMeta(force),
+      fetchProductsPage(currentPage, filterStatus, debouncedSearch, selectedCategory, force),
+    ]);
+  };
+
+  const latestFetchRef = useRef<(force?: boolean) => Promise<void>>(fetchStock);
+  latestFetchRef.current = fetchStock;
 
   const handlePullTallyMasters = async () => {
     setPullingTally(true);
@@ -496,8 +569,32 @@ export const StockPage: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchStock();
+    fetchMeta();
   }, []);
+
+  // Debounce search input (250ms) and reset to page 1 when search changes
+  useEffect(() => {
+    if (search === debouncedSearch) return;
+    const handler = setTimeout(() => {
+      setDebouncedSearch(search);
+      setCurrentPage(1);
+    }, 250);
+    return () => clearTimeout(handler);
+  }, [search, debouncedSearch]);
+
+  useEffect(() => {
+    fetchProductsPage(currentPage, filterStatus, debouncedSearch, selectedCategory);
+  }, [currentPage, filterStatus, debouncedSearch, selectedCategory, isAdmin]);
+
+  // Smooth scroll back to top of grid after page change
+  useEffect(() => {
+    if (isPageChangingRef.current) {
+      isPageChangingRef.current = false;
+      requestAnimationFrame(() => {
+        gridTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  }, [products]);
 
   useWebSocket((event, data) => {
     if (
@@ -509,18 +606,12 @@ export const StockPage: React.FC = () => {
       event === "category_deleted" ||
       event === "stock_updated"
     ) {
-      if (event === "product_created" && data && data.id) {
-        setProducts((prev) => [data as Product, ...prev.filter((p) => p.id !== data.id)]);
-      } else if (event === "product_updated" && data && data.id) {
+      if (event === "product_updated" && data && data.id) {
         setProducts((prev) => prev.map((p) => (p.id === data.id ? { ...p, ...(data as Product) } : p)));
-      } else if (event === "product_deleted" && data && data.id) {
-        if (isAdmin) {
-          setProducts((prev) => prev.map((p) => (p.id === data.id ? { ...p, is_active: false } : p)));
-        } else {
-          setProducts((prev) => prev.filter((p) => p.id !== data.id));
-        }
       }
-      fetchStock();
+      apiCache.invalidate("/products");
+      apiCache.invalidate("/categories");
+      void latestFetchRef.current(true);
     }
   });
 
@@ -713,70 +804,47 @@ export const StockPage: React.FC = () => {
     }
   };
 
-  const activeCount = products.filter((p) => p.is_active).length;
-  const deactivatedCount = products.filter((p) => !p.is_active).length;
+  const activeCount = totalCounts.active;
+  const deactivatedCount = totalCounts.deactivated;
+  const totalPages = Math.max(1, Math.ceil(totalCounts.total / pageSize));
 
-  const categoryMap = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const c of categories) {
-      map[c.id] = c.name;
+  const handlePageChange = (newPage: number) => {
+    const target = Math.max(1, Math.min(newPage, totalPages));
+    if (target !== currentPage) {
+      isPageChangingRef.current = true;
+      setCurrentPage(target);
+      setJumpPageInput("");
     }
-    return map;
-  }, [categories]);
+  };
+
+  const handleJumpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const p = parseInt(jumpPageInput, 10);
+    if (!isNaN(p) && p >= 1 && p <= totalPages) {
+      handlePageChange(p);
+    }
+  };
+
+  const getProductPageNumbers = () => {
+    const pages: (number | string)[] = [];
+    if (totalPages <= 7) {
+      for (let i = 1; i <= totalPages; i++) pages.push(i);
+    } else {
+      if (currentPage <= 4) {
+        pages.push(1, 2, 3, 4, 5, "...", totalPages);
+      } else if (currentPage >= totalPages - 3) {
+        pages.push(1, "...", totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
+      } else {
+        pages.push(1, "...", currentPage - 1, currentPage, currentPage + 1, "...", totalPages);
+      }
+    }
+    return pages;
+  };
 
   const normalizeAlphaNum = (val: string | null | undefined): string => {
     if (!val) return "";
     return val.toLowerCase().replace(/[^a-z0-9]/g, "");
   };
-
-  const filtered = useMemo(() => {
-    const rawQuery = search.trim();
-    const tokens = rawQuery ? rawQuery.toLowerCase().split(/\s+/).filter(Boolean) : [];
-    const normalizedQuery = normalizeAlphaNum(rawQuery);
-
-    return products.filter((p) => {
-      if (isAdmin) {
-        if (filterStatus === "active" && !p.is_active) return false;
-        if (filterStatus === "deactivated" && p.is_active) return false;
-      } else {
-        if (!p.is_active) return false;
-      }
-
-      if (selectedCategory !== "all" && p.category_id !== selectedCategory) {
-        return false;
-      }
-
-      if (tokens.length === 0) {
-        return true;
-      }
-
-      const catName = p.category_name || categoryMap[p.category_id] || "";
-      const searchableFields = [
-        p.name || "",
-        p.brand || "",
-        p.model || "",
-        p.sku || "",
-        catName,
-        p.size_capacity || "",
-        p.description || "",
-        p.tally_part_number || "",
-      ];
-
-      const fullText = searchableFields.join(" ").toLowerCase();
-      const normFullText = normalizeAlphaNum(fullText);
-
-      // Relaxed multi-token match: every token must be found in the combined text
-      const allTokensMatch = tokens.every((token) => fullText.includes(token));
-      if (allTokensMatch) return true;
-
-      // Relaxed punctuation/alphanumeric match: ignores hyphens, slashes, spacing (e.g. "GXI-360" vs "GXI 360")
-      if (normalizedQuery && normFullText.includes(normalizedQuery)) {
-        return true;
-      }
-
-      return false;
-    });
-  }, [products, search, selectedCategory, filterStatus, isAdmin, categoryMap]);
 
   const filteredProductSerials = useMemo(() => {
     const rawQuery = serialSearch.trim();
@@ -899,7 +967,10 @@ export const StockPage: React.FC = () => {
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl w-fit text-xs font-medium">
               <button
                 type="button"
-                onClick={() => setFilterStatus("active")}
+                onClick={() => {
+                  setFilterStatus("active");
+                  setCurrentPage(1);
+                }}
                 className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
                   filterStatus === "active"
                     ? "bg-white text-emerald-700 font-semibold shadow-xs"
@@ -911,7 +982,10 @@ export const StockPage: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setFilterStatus("deactivated")}
+                onClick={() => {
+                  setFilterStatus("deactivated");
+                  setCurrentPage(1);
+                }}
                 className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
                   filterStatus === "deactivated"
                     ? "bg-white text-amber-800 font-semibold shadow-xs"
@@ -938,7 +1012,11 @@ export const StockPage: React.FC = () => {
             {search && (
               <button
                 type="button"
-                onClick={() => setSearch("")}
+                onClick={() => {
+                  setSearch("");
+                  setDebouncedSearch("");
+                  setCurrentPage(1);
+                }}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 rounded cursor-pointer"
                 title="Clear search"
               >
@@ -954,6 +1032,8 @@ export const StockPage: React.FC = () => {
             onClick={() => {
               setSelectedCategory("all");
               setSearch("");
+              setDebouncedSearch("");
+              setCurrentPage(1);
             }}
             className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               selectedCategory === "all"
@@ -961,42 +1041,28 @@ export const StockPage: React.FC = () => {
                 : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
             }`}
           >
-            All Categories ({products.filter((p) => {
-              if (isAdmin) {
-                if (filterStatus === "active" && !p.is_active) return false;
-                if (filterStatus === "deactivated" && p.is_active) return false;
-              }
-              return true;
-            }).length})
+            All Categories ({isAdmin && filterStatus === "deactivated" ? deactivatedCount : activeCount})
           </button>
           {categories
             .filter((c) => {
-              const count = products.filter((p) => {
-                if (p.category_id !== c.id) return false;
-                if (isAdmin) {
-                  if (filterStatus === "active" && !p.is_active) return false;
-                  if (filterStatus === "deactivated" && p.is_active) return false;
-                }
-                return true;
-              }).length;
+              const count = isAdmin && filterStatus === "deactivated"
+                ? (c.deactivated_product_count ?? 0)
+                : (c.product_count ?? 0);
               if (showEmptyCategories) return true;
               return count > 0 || selectedCategory === c.id;
             })
             .map((c) => {
-              const count = products.filter((p) => {
-                if (p.category_id !== c.id) return false;
-                if (isAdmin) {
-                  if (filterStatus === "active" && !p.is_active) return false;
-                  if (filterStatus === "deactivated" && p.is_active) return false;
-                }
-                return true;
-              }).length;
+              const count = isAdmin && filterStatus === "deactivated"
+                ? (c.deactivated_product_count ?? 0)
+                : (c.product_count ?? 0);
               return (
                 <button
                   key={c.id}
                   onClick={() => {
                     setSelectedCategory(c.id);
                     setSearch("");
+                    setDebouncedSearch("");
+                    setCurrentPage(1);
                   }}
                   className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer flex items-center gap-1.5 ${
                     selectedCategory === c.id
@@ -1020,8 +1086,15 @@ export const StockPage: React.FC = () => {
       </div>
 
       {/* Products Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {filtered.map((p) => (
+      <div ref={gridTopRef} className="scroll-mt-4" />
+
+      {loading && products.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-slate-500 text-xs">
+          Loading stock models...
+        </div>
+      ) : (
+        <div className={`grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 transition-opacity ${loading ? "opacity-60" : "opacity-100"}`}>
+          {products.map((p) => (
           <div
             key={p.id}
             onClick={() => openSerialModal(p)}
@@ -1202,9 +1275,10 @@ export const StockPage: React.FC = () => {
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
 
-      {filtered.length === 0 && !loading && (
+      {products.length === 0 && !loading && (
         <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-slate-400 space-y-3">
           <Layers size={32} className="mx-auto text-slate-300" />
           <p className="text-sm font-medium text-slate-600">No products match your filter.</p>
@@ -1218,7 +1292,9 @@ export const StockPage: React.FC = () => {
               type="button"
               onClick={() => {
                 setSearch("");
+                setDebouncedSearch("");
                 setSelectedCategory("all");
+                setCurrentPage(1);
               }}
               className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
             >
@@ -1226,6 +1302,115 @@ export const StockPage: React.FC = () => {
               Reset filters
             </button>
           )}
+        </div>
+      )}
+
+      {totalCounts.total > 0 && (
+        <div className="px-4 py-3.5 bg-white border border-slate-200 rounded-2xl shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div className="text-xs text-slate-500 flex items-center gap-1.5">
+            <span>Showing</span>
+            <span className="font-bold text-slate-900">
+              {((currentPage - 1) * pageSize + 1).toLocaleString()}
+            </span>
+            <span>-</span>
+            <span className="font-bold text-slate-900">
+              {Math.min(currentPage * pageSize, totalCounts.total).toLocaleString()}
+            </span>
+            <span>of</span>
+            <span className="font-bold text-slate-900">{totalCounts.total.toLocaleString()}</span>
+            <span>models</span>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => handlePageChange(1)}
+              disabled={currentPage === 1 || loading}
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+              title="First Page"
+            >
+              <ChevronsLeft size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handlePageChange(currentPage - 1)}
+              disabled={currentPage === 1 || loading}
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+              title="Previous Page"
+            >
+              <ChevronLeft size={15} />
+            </button>
+
+            <div className="flex items-center gap-1 mx-1">
+              {getProductPageNumbers().map((pg, idx) => {
+                if (pg === "...") {
+                  return (
+                    <span key={`dots-${idx}`} className="px-2 py-1 text-xs text-slate-400">
+                      ...
+                    </span>
+                  );
+                }
+                const pageNum = Number(pg);
+                const isActive = pageNum === currentPage;
+                return (
+                  <button
+                    key={`page-${pageNum}`}
+                    type="button"
+                    onClick={() => handlePageChange(pageNum)}
+                    disabled={loading}
+                    className={`min-w-[32px] h-8 px-2 text-xs font-semibold rounded-lg transition-all ${
+                      isActive
+                        ? "bg-[#3C3489] text-white shadow-sm"
+                        : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+                    }`}
+                  >
+                    {pageNum}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handlePageChange(currentPage + 1)}
+              disabled={currentPage >= totalPages || loading}
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+              title="Next Page"
+            >
+              <ChevronRight size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handlePageChange(totalPages)}
+              disabled={currentPage >= totalPages || loading}
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+              title="Last Page"
+            >
+              <ChevronsRight size={15} />
+            </button>
+          </div>
+
+          <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 text-xs">
+            <span className="text-slate-500">Go to:</span>
+            <input
+              type="number"
+              min={1}
+              max={totalPages}
+              value={jumpPageInput}
+              onChange={(e) => setJumpPageInput(e.target.value)}
+              placeholder={String(currentPage)}
+              className="w-14 px-2 py-1 text-center font-medium text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-[#3C3489]/20 focus:border-[#3C3489]"
+            />
+            <button
+              type="submit"
+              disabled={loading}
+              className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-all cursor-pointer shadow-xs"
+            >
+              Go
+            </button>
+          </form>
         </div>
       )}
 

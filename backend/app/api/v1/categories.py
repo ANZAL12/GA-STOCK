@@ -2,7 +2,7 @@ from typing import Annotated, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import json
@@ -29,16 +29,23 @@ async def list_categories(
     List categories. Accessible by both admin and staff.
     Includes count of products associated with each category.
     """
-    # Subquery for active product count only (exclude deactivated/deleted products)
+    # Subquery for active & deactivated product counts per category
     count_subq = (
-        select(Product.category_id, func.count(Product.id).label("prod_count"))
-        .where(Product.is_active == True)
+        select(
+            Product.category_id,
+            func.count(case((Product.is_active == True, 1))).label("prod_count"),
+            func.count(case((Product.is_active == False, 1))).label("deact_count"),
+        )
         .group_by(Product.category_id)
         .subquery()
     )
 
     query = (
-        select(Category, func.coalesce(count_subq.c.prod_count, 0).label("product_count"))
+        select(
+            Category,
+            func.coalesce(count_subq.c.prod_count, 0).label("product_count"),
+            func.coalesce(count_subq.c.deact_count, 0).label("deact_count"),
+        )
         .outerjoin(count_subq, Category.id == count_subq.c.category_id)
         .order_by(Category.name.asc())
     )
@@ -53,9 +60,10 @@ async def list_categories(
     rows = result.all()
 
     responses = []
-    for cat, p_count in rows:
+    for cat, p_count, d_count in rows:
         resp = CategoryResponse.model_validate(cat)
-        resp.product_count = p_count
+        resp.product_count = int(p_count or 0)
+        resp.deactivated_product_count = int(d_count or 0)
         responses.append(resp)
 
     return responses

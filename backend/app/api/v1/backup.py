@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, Upl
 from pydantic import BaseModel
 from sqlalchemy import Boolean, Date, DateTime, Enum as SAEnum, Float, Integer, delete, func, select
 from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
@@ -297,16 +297,28 @@ def _validate_and_prepare_backup(
 def _reconcile_foreign_keys(
     prepared: Dict[str, List[Dict[str, Any]]],
     admin: User,
+    existing_ids: Optional[Dict[str, set]] = None,
+    existing_general_cat_id: Optional[uuid.UUID] = None,
 ) -> None:
     """
     Ensure every child row references valid parent records.
     Inject fallback records or reassign orphaned FKs so foreign key constraints are never violated.
     """
     admin_id = admin.id
+    existing = existing_ids or {}
 
     # 1. Categories & Products
-    known_cat_ids = {c["id"] for c in prepared.get("categories", []) if c.get("id")}
-    fallback_cat_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    known_cat_ids = {c["id"] for c in prepared.get("categories", []) if c.get("id")} | existing.get("categories", set())
+    known_cat_by_lower = {
+        (c.get("name") or "").strip().lower(): c["id"]
+        for c in prepared.get("categories", [])
+        if c.get("id") and c.get("name")
+    }
+    fallback_cat_id = (
+        existing_general_cat_id
+        or known_cat_by_lower.get("general")
+        or uuid.UUID("00000000-0000-0000-0000-000000000001")
+    )
     cat_injected = False
     for prod in prepared.get("products", []):
         if prod.get("category_id") not in known_cat_ids:
@@ -316,9 +328,9 @@ def _reconcile_foreign_keys(
                     {
                         "id": fallback_cat_id,
                         "name": "General",
-                        "code": "GEN",
+                        "has_dual_serial": False,
+                        "is_active": True,
                         "source": "SYSTEM",
-                        "is_hidden": False,
                         "created_at": now_ist(),
                         "updated_at": now_ist(),
                     },
@@ -328,7 +340,7 @@ def _reconcile_foreign_keys(
             prod["category_id"] = fallback_cat_id
 
     # 2. Users FKs
-    known_user_ids = {u["id"] for u in prepared.get("users", []) if u.get("id")}
+    known_user_ids = {u["id"] for u in prepared.get("users", []) if u.get("id")} | existing.get("users", set())
     known_user_ids.add(admin_id)
 
     for ib in prepared.get("inward_batches", []):
@@ -344,6 +356,8 @@ def _reconcile_foreign_keys(
     for ret in prepared.get("returns", []):
         if ret.get("received_by_user_id") not in known_user_ids:
             ret["received_by_user_id"] = admin_id
+        if ret.get("approved_by_user_id") and ret.get("approved_by_user_id") not in known_user_ids:
+            ret["approved_by_user_id"] = None
 
     for hist in prepared.get("serial_history", []):
         if hist.get("user_id") not in known_user_ids:
@@ -357,20 +371,30 @@ def _reconcile_foreign_keys(
         if dev.get("approved_by_user_id") and dev.get("approved_by_user_id") not in known_user_ids:
             dev["approved_by_user_id"] = None
 
-    # 3. Devices FK in batches and history (device_id is nullable)
-    known_device_ids = {d["id"] for d in prepared.get("devices", []) if d.get("id")}
+    for tv in prepared.get("tally_sales_vouchers", []):
+        if tv.get("processed_by_user_id") and tv.get("processed_by_user_id") not in known_user_ids:
+            tv["processed_by_user_id"] = None
+
+    # 3. Devices FK in batches, returns, audit, and history (device_id is nullable)
+    known_device_ids = {d["id"] for d in prepared.get("devices", []) if d.get("id")} | existing.get("devices", set())
     for ib in prepared.get("inward_batches", []):
         if ib.get("device_id") and ib.get("device_id") not in known_device_ids:
             ib["device_id"] = None
     for ob in prepared.get("outward_batches", []):
         if ob.get("device_id") and ob.get("device_id") not in known_device_ids:
             ob["device_id"] = None
+    for ret in prepared.get("returns", []):
+        if ret.get("device_id") and ret.get("device_id") not in known_device_ids:
+            ret["device_id"] = None
     for hist in prepared.get("serial_history", []):
         if hist.get("device_id") and hist.get("device_id") not in known_device_ids:
             hist["device_id"] = None
+    for al in prepared.get("audit_log", []):
+        if al.get("device_id") and al.get("device_id") not in known_device_ids:
+            al["device_id"] = None
 
     # 4. Shops
-    known_shop_ids = {s["id"] for s in prepared.get("shops", []) if s.get("id")}
+    known_shop_ids = {s["id"] for s in prepared.get("shops", []) if s.get("id")} | existing.get("shops", set())
     fallback_shop_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
     shop_injected = False
 
@@ -384,7 +408,8 @@ def _reconcile_foreign_keys(
                 {
                     "id": fallback_shop_id,
                     "name": "Main Godown / Direct",
-                    "code": "GODOWN",
+                    "city": "Local",
+                    "source": "SYSTEM",
                     "is_active": True,
                     "created_at": now_ist(),
                     "updated_at": now_ist(),
@@ -403,9 +428,12 @@ def _reconcile_foreign_keys(
     for sn in prepared.get("serial_numbers", []):
         if sn.get("current_shop_id") and sn.get("current_shop_id") not in known_shop_ids:
             sn["current_shop_id"] = None
+    for hist in prepared.get("serial_history", []):
+        if hist.get("shop_id") and hist.get("shop_id") not in known_shop_ids:
+            hist["shop_id"] = None
 
-    # 5. Products FK in serials, batches, lines, returns
-    known_product_ids = {p["id"] for p in prepared.get("products", []) if p.get("id")}
+    # 5. Products FK in serials, batches, lines, returns, voucher items
+    known_product_ids = {p["id"] for p in prepared.get("products", []) if p.get("id")} | existing.get("products", set())
     fallback_prod_id = uuid.UUID("00000000-0000-0000-0000-000000000003")
     prod_injected = False
 
@@ -414,17 +442,37 @@ def _reconcile_foreign_keys(
         if pid in known_product_ids:
             return pid
         if not prod_injected and fallback_prod_id not in known_product_ids:
-            cat_target = fallback_cat_id if fallback_cat_id in known_cat_ids else (next(iter(known_cat_ids)) if known_cat_ids else None)
+            cat_target = fallback_cat_id if fallback_cat_id in known_cat_ids else next(iter(known_cat_ids), None)
+            if cat_target is None:
+                prepared.setdefault("categories", []).insert(
+                    0,
+                    {
+                        "id": fallback_cat_id,
+                        "name": "General",
+                        "has_dual_serial": False,
+                        "is_active": True,
+                        "source": "SYSTEM",
+                        "created_at": now_ist(),
+                        "updated_at": now_ist(),
+                    },
+                )
+                known_cat_ids.add(fallback_cat_id)
+                cat_target = fallback_cat_id
             prepared.setdefault("products", []).insert(
                 0,
                 {
                     "id": fallback_prod_id,
                     "name": "General Restored Model",
+                    "sku": None,
+                    "category_id": cat_target,
                     "brand": "GENERAL",
                     "model": "RESTORED-MODEL",
-                    "category_id": cat_target,
+                    "unit": "piece",
+                    "serial_number_required": True,
+                    "opening_stock_qty": 0,
+                    "current_stock_qty": 0,
+                    "has_had_inward": False,
                     "is_active": True,
-                    "is_hidden": False,
                     "tally_stock_qty": 0,
                     "source": "SYSTEM",
                     "created_at": now_ist(),
@@ -445,27 +493,41 @@ def _reconcile_foreign_keys(
         ol["product_id"] = _ensure_product(ol.get("product_id"))
     for ret in prepared.get("returns", []):
         ret["product_id"] = _ensure_product(ret.get("product_id"))
+    for vi in prepared.get("tally_voucher_items", []):
+        if vi.get("product_id") and vi.get("product_id") not in known_product_ids:
+            vi["product_id"] = None
 
-    # 6. Serial Number ID in lines and history
-    known_serial_ids = {s["id"] for s in prepared.get("serial_numbers", []) if s.get("id")}
+    # 6. Serial Number ID & Batch IDs
+    known_serial_ids = {s["id"] for s in prepared.get("serial_numbers", []) if s.get("id")} | existing.get("serial_numbers", set())
+    known_inward_batch_ids = {b["id"] for b in prepared.get("inward_batches", []) if b.get("id")} | existing.get("inward_batches", set())
+    known_outward_batch_ids = {b["id"] for b in prepared.get("outward_batches", []) if b.get("id")} | existing.get("outward_batches", set())
+    known_outward_line_ids = {ol["id"] for ol in prepared.get("outward_lines", []) if ol.get("id")} | existing.get("outward_lines", set())
+    known_return_ids = {r["id"] for r in prepared.get("returns", []) if r.get("id")} | existing.get("returns", set())
+
     for ol in prepared.get("outward_lines", []):
         if ol.get("serial_number_id") and ol.get("serial_number_id") not in known_serial_ids:
             ol["serial_number_id"] = None
     for ret in prepared.get("returns", []):
         if ret.get("serial_number_id") and ret.get("serial_number_id") not in known_serial_ids:
             ret["serial_number_id"] = None
+        if ret.get("outward_line_id") and ret.get("outward_line_id") not in known_outward_line_ids:
+            ret["outward_line_id"] = None
     for hist in prepared.get("serial_history", []):
         if hist.get("serial_number_id") and hist.get("serial_number_id") not in known_serial_ids:
             hist["serial_number_id"] = None
+        if hist.get("inward_batch_id") and hist.get("inward_batch_id") not in known_inward_batch_ids:
+            hist["inward_batch_id"] = None
+        if hist.get("outward_batch_id") and hist.get("outward_batch_id") not in known_outward_batch_ids:
+            hist["outward_batch_id"] = None
+        if hist.get("return_id") and hist.get("return_id") not in known_return_ids:
+            hist["return_id"] = None
 
-    known_inward_batch_ids = {b["id"] for b in prepared.get("inward_batches", []) if b.get("id")}
     prepared["inward_lines"] = [
         il
         for il in prepared.get("inward_lines", [])
         if il.get("batch_id") in known_inward_batch_ids and il.get("serial_number_id") in known_serial_ids
     ]
 
-    known_outward_batch_ids = {b["id"] for b in prepared.get("outward_batches", []) if b.get("id")}
     prepared["outward_lines"] = [
         ol
         for ol in prepared.get("outward_lines", [])
@@ -473,12 +535,183 @@ def _reconcile_foreign_keys(
     ]
 
     # 7. Tally vouchers and items
-    known_voucher_ids = {v["id"] for v in prepared.get("tally_sales_vouchers", []) if v.get("id")}
+    known_voucher_ids = {v["id"] for v in prepared.get("tally_sales_vouchers", []) if v.get("id")} | existing.get("tally_sales_vouchers", set())
     prepared["tally_voucher_items"] = [
         vi
         for vi in prepared.get("tally_voucher_items", [])
         if vi.get("voucher_id") in known_voucher_ids
     ]
+
+
+async def _prepare_merge_id_mappings(
+    db: AsyncSession,
+    prepared: Dict[str, List[Dict[str, Any]]],
+) -> Tuple[Dict[str, set], Optional[uuid.UUID]]:
+    """
+    In 'merge' mode, match backup rows against existing DB rows sharing natural unique keys
+    (username, device_uid, category name, product SKU/name, serial_number, voucher guid)
+    and remap child FKs to the surviving DB UUIDs so skipping existing parents never breaks children.
+    """
+    existing_ids: Dict[str, set] = {}
+
+    # Existing ID sets for tables whose children might reference already-present rows
+    for t_name, m_cls in (
+        ("shops", Shop),
+        ("inward_batches", InwardBatch),
+        ("outward_batches", OutwardBatch),
+        ("outward_lines", OutwardLine),
+        ("returns", Return),
+    ):
+        res = await db.execute(select(m_cls.id))
+        existing_ids[t_name] = set(res.scalars().all())
+
+    # 1. Users (unique username)
+    user_rows = (await db.execute(select(User.id, User.username))).all()
+    existing_ids["users"] = {uid for uid, _ in user_rows}
+    user_by_name = {uname.strip().lower(): uid for uid, uname in user_rows if uname}
+    user_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_users = []
+    for u in prepared.get("users", []):
+        uname = (u.get("username") or "").strip().lower()
+        target_id = user_by_name.get(uname)
+        if target_id and target_id != u.get("id"):
+            if u.get("id"):
+                user_remap[u["id"]] = target_id
+            continue
+        if uname:
+            user_by_name.setdefault(uname, u["id"])
+        filtered_users.append(u)
+    prepared["users"] = filtered_users
+    if user_remap:
+        for t_name, col in (
+            ("inward_batches", "received_by_user_id"),
+            ("outward_batches", "dispatched_by_user_id"),
+            ("outward_batches", "cancelled_by_user_id"),
+            ("returns", "received_by_user_id"),
+            ("returns", "approved_by_user_id"),
+            ("serial_history", "user_id"),
+            ("audit_log", "user_id"),
+            ("devices", "approved_by_user_id"),
+            ("tally_sales_vouchers", "processed_by_user_id"),
+        ):
+            for row in prepared.get(t_name, []):
+                if row.get(col) in user_remap:
+                    row[col] = user_remap[row[col]]
+
+    # 2. Devices (unique device_uid)
+    dev_rows = (await db.execute(select(Device.id, Device.device_uid))).all()
+    existing_ids["devices"] = {did for did, _ in dev_rows}
+    dev_by_uid = {uid_str.strip(): did for did, uid_str in dev_rows if uid_str}
+    dev_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_devices = []
+    for d in prepared.get("devices", []):
+        duid = (d.get("device_uid") or "").strip()
+        target_id = dev_by_uid.get(duid)
+        if target_id and target_id != d.get("id"):
+            if d.get("id"):
+                dev_remap[d["id"]] = target_id
+            continue
+        if duid:
+            dev_by_uid.setdefault(duid, d["id"])
+        filtered_devices.append(d)
+    prepared["devices"] = filtered_devices
+    if dev_remap:
+        for t_name in ("inward_batches", "outward_batches", "returns", "serial_history", "audit_log"):
+            for row in prepared.get(t_name, []):
+                if row.get("device_id") in dev_remap:
+                    row["device_id"] = dev_remap[row["device_id"]]
+
+    # 3. Categories (unique name)
+    cat_rows = (await db.execute(select(Category.id, Category.name))).all()
+    existing_ids["categories"] = {cid for cid, _ in cat_rows}
+    cat_by_name = {cname.strip().lower(): cid for cid, cname in cat_rows if cname}
+    cat_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_cats = []
+    for c in prepared.get("categories", []):
+        cname = (c.get("name") or "").strip().lower()
+        target_id = cat_by_name.get(cname)
+        if target_id and target_id != c.get("id"):
+            if c.get("id"):
+                cat_remap[c["id"]] = target_id
+            continue
+        if cname:
+            cat_by_name.setdefault(cname, c["id"])
+        filtered_cats.append(c)
+    prepared["categories"] = filtered_cats
+    if cat_remap:
+        for prod in prepared.get("products", []):
+            if prod.get("category_id") in cat_remap:
+                prod["category_id"] = cat_remap[prod["category_id"]]
+
+    # 4. Products (unique sku, plus remap matching SKU)
+    prod_rows = (await db.execute(select(Product.id, Product.sku))).all()
+    existing_ids["products"] = {pid for pid, _ in prod_rows}
+    prod_by_sku = {psku.strip(): pid for pid, psku in prod_rows if psku}
+    prod_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_prods = []
+    for p in prepared.get("products", []):
+        psku = (p.get("sku") or "").strip() if p.get("sku") else None
+        target_id = prod_by_sku.get(psku) if psku else None
+        if target_id and target_id != p.get("id"):
+            if p.get("id"):
+                prod_remap[p["id"]] = target_id
+            continue
+        if psku:
+            prod_by_sku.setdefault(psku, p["id"])
+        filtered_prods.append(p)
+    prepared["products"] = filtered_prods
+    if prod_remap:
+        for t_name in ("serial_numbers", "inward_batches", "outward_batches", "outward_lines", "returns", "tally_voucher_items"):
+            for row in prepared.get(t_name, []):
+                if row.get("product_id") in prod_remap:
+                    row["product_id"] = prod_remap[row["product_id"]]
+
+    # 5. Serial Numbers (unique serial_number)
+    sn_rows = (await db.execute(select(SerialNumber.id, SerialNumber.serial_number))).all()
+    existing_ids["serial_numbers"] = {sid for sid, _ in sn_rows}
+    sn_by_num = {snum.strip(): sid for sid, snum in sn_rows if snum}
+    sn_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_sns = []
+    for sn in prepared.get("serial_numbers", []):
+        snum = (sn.get("serial_number") or "").strip()
+        target_id = sn_by_num.get(snum)
+        if target_id and target_id != sn.get("id"):
+            if sn.get("id"):
+                sn_remap[sn["id"]] = target_id
+            continue
+        if snum:
+            sn_by_num.setdefault(snum, sn["id"])
+        filtered_sns.append(sn)
+    prepared["serial_numbers"] = filtered_sns
+    if sn_remap:
+        for t_name in ("inward_lines", "outward_lines", "returns", "serial_history"):
+            for row in prepared.get(t_name, []):
+                if row.get("serial_number_id") in sn_remap:
+                    row["serial_number_id"] = sn_remap[row["serial_number_id"]]
+
+    # 6. Tally Vouchers (unique guid)
+    tv_rows = (await db.execute(select(TallySalesVoucher.id, TallySalesVoucher.guid))).all()
+    existing_ids["tally_sales_vouchers"] = {tid for tid, _ in tv_rows}
+    tv_by_guid = {tguid.strip(): tid for tid, tguid in tv_rows if tguid}
+    tv_remap: Dict[uuid.UUID, uuid.UUID] = {}
+    filtered_tvs = []
+    for tv in prepared.get("tally_sales_vouchers", []):
+        tguid = (tv.get("guid") or "").strip()
+        target_id = tv_by_guid.get(tguid)
+        if target_id and target_id != tv.get("id"):
+            if tv.get("id"):
+                tv_remap[tv["id"]] = target_id
+            continue
+        if tguid:
+            tv_by_guid.setdefault(tguid, tv["id"])
+        filtered_tvs.append(tv)
+    prepared["tally_sales_vouchers"] = filtered_tvs
+    if tv_remap:
+        for vi in prepared.get("tally_voucher_items", []):
+            if vi.get("voucher_id") in tv_remap:
+                vi["voucher_id"] = tv_remap[vi["voucher_id"]]
+
+    return existing_ids, cat_by_name.get("general")
 
 
 async def _execute_restore(
@@ -488,7 +721,17 @@ async def _execute_restore(
     mode: Literal["replace", "merge"],
     source_exported_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    _reconcile_foreign_keys(prepared, admin)
+    existing_ids: Dict[str, set] = {}
+    existing_general_cat_id: Optional[uuid.UUID] = None
+    if mode == "merge":
+        existing_ids, existing_general_cat_id = await _prepare_merge_id_mappings(db, prepared)
+
+    _reconcile_foreign_keys(
+        prepared,
+        admin,
+        existing_ids=existing_ids,
+        existing_general_cat_id=existing_general_cat_id,
+    )
 
     restored_counts: Dict[str, int] = {}
 
@@ -513,18 +756,15 @@ async def _execute_restore(
             stmt = pg_insert(model_cls.__table__).values(chunk)
             if mode == "merge":
                 stmt = stmt.on_conflict_do_nothing()
-
-            try:
-                res = await db.execute(stmt)
-                if mode == "merge" and res.rowcount is not None and res.rowcount >= 0:
-                    inserted_for_table += res.rowcount
-                else:
-                    inserted_for_table += len(chunk)
-            except IntegrityError as chunk_exc:
-                if mode == "merge":
-                    # Chunk had a conflict or constraint failure; fall back to individual rows using savepoints
+                try:
+                    # Savepoint isolates chunk failures so PostgreSQL never aborts the outer transaction
+                    async with db.begin_nested():
+                        res = await db.execute(stmt)
+                        if res.rowcount is not None and res.rowcount >= 0:
+                            inserted_for_table += res.rowcount
+                except SQLAlchemyError as chunk_exc:
                     logger.warning(
-                        f"Chunk insert for '{table_name}' hit constraint: {chunk_exc.orig}; falling back to row-by-row insertion."
+                        f"Chunk insert for '{table_name}' hit constraint: {getattr(chunk_exc, 'orig', chunk_exc)}; falling back to row-by-row insertion."
                     )
                     for single_row in chunk:
                         try:
@@ -539,7 +779,11 @@ async def _execute_restore(
                                     inserted_for_table += single_res.rowcount
                         except Exception as row_exc:
                             logger.debug(f"Skipped row in '{table_name}': {row_exc}")
-                else:
+            else:
+                try:
+                    res = await db.execute(stmt)
+                    inserted_for_table += len(chunk)
+                except IntegrityError as chunk_exc:
                     orig_msg = str(getattr(chunk_exc, "orig", chunk_exc))
                     logger.error(
                         f"Full replace failed on table '{table_name}': {orig_msg}", exc_info=True
