@@ -155,6 +155,8 @@ class ApiCache {
       case "product_deleted":
         this.invalidate("/products");
         this.invalidate("/reports");
+        this.invalidate("/serials");
+        this.invalidate("/outward");
         break;
 
       case "category_created":

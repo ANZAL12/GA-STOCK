@@ -107,6 +107,10 @@ class ProductBrandAssignRequest(BaseModel):
     category_id: Optional[uuid.UUID] = None
 
 
+class ProductMergeRequest(BaseModel):
+    target_product_id: uuid.UUID
+
+
 class ProductSerialItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

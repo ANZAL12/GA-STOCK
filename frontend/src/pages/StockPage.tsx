@@ -28,7 +28,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
-  ChevronsRight
+  ChevronsRight,
+  GitMerge
 } from "lucide-react";
 
 export const StockPage: React.FC = () => {
@@ -79,6 +80,14 @@ export const StockPage: React.FC = () => {
   });
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Combine / Merge with another model state (in Edit Modal)
+  const [showMergeSection, setShowMergeSection] = useState(false);
+  const [mergeSearch, setMergeSearch] = useState("");
+  const [mergeCandidates, setMergeCandidates] = useState<Product[]>([]);
+  const [mergeSearching, setMergeSearching] = useState(false);
+  const [mergeTarget, setMergeTarget] = useState<Product | null>(null);
+  const [merging, setMerging] = useState(false);
 
   // Bulk / Parcel Modal state
   const [modalMode, setModalMode] = useState<"single" | "bulk">("single");
@@ -229,7 +238,7 @@ export const StockPage: React.FC = () => {
     setSerialCurrentPage(1);
     setSerialActionMsg(null);
     try {
-      const list = await apiRequest<ProductSerialItem[]>(`/products/${p.id}/serials`);
+      const list = await apiRequest<ProductSerialItem[]>(`/products/${p.id}/serials`, { cache: false });
       setProductSerials(list);
     } catch (err: any) {
       console.error("Failed to load serials", err);
@@ -606,7 +615,9 @@ export const StockPage: React.FC = () => {
       event === "category_deleted" ||
       event === "stock_updated"
     ) {
-      if (event === "product_updated" && data && data.id) {
+      if (event === "product_deleted" && data && data.id) {
+        setProducts((prev) => prev.filter((p) => p.id !== data.id));
+      } else if (event === "product_updated" && data && data.id) {
         setProducts((prev) => prev.map((p) => (p.id === data.id ? { ...p, ...(data as Product) } : p)));
       }
       apiCache.invalidate("/products");
@@ -631,7 +642,94 @@ export const StockPage: React.FC = () => {
       is_active: p.is_active,
     });
     setFormError(null);
+    setShowMergeSection(false);
+    setMergeSearch(p.model);
+    setMergeCandidates([]);
+    setMergeTarget(null);
     setIsModalOpen(true);
+  };
+
+  useEffect(() => {
+    if (!isModalOpen || !editingProduct || !showMergeSection) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setMergeSearching(true);
+      try {
+        const params = new URLSearchParams();
+        if (mergeSearch.trim()) params.append("q", mergeSearch.trim());
+        params.append("limit", "25");
+        params.append("offset", "0");
+        const res = await apiRequest<PaginatedProductResponse>(
+          `/products/paginated?${params.toString()}`,
+          { cache: false }
+        );
+        if (!cancelled) {
+          setMergeCandidates((res.items || []).filter((item) => item.id !== editingProduct.id));
+        }
+      } catch {
+        if (!cancelled) setMergeCandidates([]);
+      } finally {
+        if (!cancelled) setMergeSearching(false);
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isModalOpen, editingProduct, showMergeSection, mergeSearch]);
+
+  const formatProductLabel = (p: Product) => {
+    const model = (p.model || "").trim();
+    const brand = (p.brand || "").trim();
+    if (!brand) return model || p.name;
+    return model.toLowerCase().startsWith(brand.toLowerCase()) ? model : `${brand} ${model}`;
+  };
+
+  const handleMergeProduct = async () => {
+    if (!editingProduct || !mergeTarget) return;
+    const fromLabel = formatProductLabel(editingProduct);
+    const toLabel = formatProductLabel(mergeTarget);
+    const fromCat = editingProduct.category_name || "Category";
+    const toCat = mergeTarget.category_name || "Category";
+    const confirmMsg =
+      `MOVE DATA TO SELECTED MODEL?\n\n` +
+      `From (will be removed): ${fromLabel} [${fromCat}]\n` +
+      `Into (will keep all data): ${toLabel} [${toCat}]\n\n` +
+      `All scanned serials, inward/outward batches, returns, Tally bill links, and stock quantities will move into "${toLabel} [${toCat}]".`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setMerging(true);
+    setFormError(null);
+    try {
+      const sourceId = editingProduct.id;
+      const sourceWasActive = editingProduct.is_active;
+      const updatedTarget = await apiRequest<Product>(`/products/${sourceId}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ target_product_id: mergeTarget.id }),
+      });
+
+      // Instantly reflect removal of source and updated stock/counts on target in UI
+      setProducts((prev) =>
+        prev
+          .filter((p) => p.id !== sourceId)
+          .map((p) => (p.id === updatedTarget.id ? updatedTarget : p))
+      );
+      setTotalCounts((prev) => ({
+        total: Math.max(0, prev.total - 1),
+        active: sourceWasActive ? Math.max(0, prev.active - 1) : prev.active,
+        deactivated: !sourceWasActive ? Math.max(0, prev.deactivated - 1) : prev.deactivated,
+      }));
+      setIsModalOpen(false);
+      setEditingProduct(null);
+      setMergeTarget(null);
+      setTallyNotice(`Moved data from "${fromLabel} [${fromCat}]" into "${toLabel} [${toCat}]".`);
+      setTimeout(() => setTallyNotice(null), 5000);
+      void fetchStock(true);
+    } catch (err: any) {
+      setFormError(err.message || "Failed to move model data.");
+    } finally {
+      setMerging(false);
+    }
   };
 
   const handleBulkSave = async (e: React.FormEvent) => {
@@ -1871,7 +1969,114 @@ export const StockPage: React.FC = () => {
               )}
             </div>
 
-            <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2">
+              {editingProduct && isAdmin && (
+                <div className="sm:col-span-2 border border-indigo-200 bg-indigo-50/40 rounded-xl overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowMergeSection((prev) => !prev)}
+                    className="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-indigo-50/80 transition-colors cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
+                      <GitMerge size={14} className="text-indigo-600" />
+                      Move Data to Another Model Number
+                    </span>
+                    <span className="text-[11px] font-medium text-indigo-600">
+                      {showMergeSection ? "Hide" : "Move data"}
+                    </span>
+                  </button>
+
+                  {showMergeSection && (
+                    <div className="px-3.5 pb-3.5 pt-2 border-t border-indigo-200/70 space-y-2.5 bg-white/80">
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        Move all serials, inward/outward history, returns, Tally bills, and stock from{" "}
+                        <span className="font-semibold text-slate-900">{formatProductLabel(editingProduct)}</span>{" "}
+                        ({editingProduct.category_name}) into the selected model below and remove this duplicate.
+                      </p>
+
+                      <div className="relative">
+                        <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          value={mergeSearch}
+                          onChange={(e) => {
+                            setMergeSearch(e.target.value);
+                            setMergeTarget(null);
+                          }}
+                          placeholder="Search target model no, name, or brand..."
+                          className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-[#3C3489]/20 focus:border-[#3C3489]"
+                        />
+                      </div>
+
+                      <div className="max-h-44 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100 bg-white">
+                        {mergeSearching ? (
+                          <div className="p-3 text-center text-[11px] text-slate-500">
+                            Searching matching models...
+                          </div>
+                        ) : mergeCandidates.length === 0 ? (
+                          <div className="p-3 text-center text-[11px] text-slate-400">
+                            No other matching models found.
+                          </div>
+                        ) : (
+                          mergeCandidates.map((cand) => {
+                            const selected = mergeTarget?.id === cand.id;
+                            return (
+                              <button
+                                key={cand.id}
+                                type="button"
+                                onClick={() => setMergeTarget(cand)}
+                                className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                  selected ? "bg-indigo-50" : "hover:bg-slate-50"
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-xs font-semibold text-slate-900 truncate">
+                                      {formatProductLabel(cand)}
+                                    </span>
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                      {cand.category_name}
+                                    </span>
+                                    {!cand.is_active && (
+                                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                                        Deactivated
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 mt-0.5">
+                                    Physical: {Math.max(0, cand.current_stock_qty)} • Tally: {cand.tally_stock_qty ?? "—"} • Dispatched: {cand.dispatched_qty ?? 0}
+                                  </div>
+                                </div>
+                                {selected && (
+                                  <Check size={15} className="text-indigo-600 shrink-0" />
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {mergeTarget && (
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-[11px] font-medium text-indigo-900 truncate">
+                            Selected: <strong>{mergeTarget.category_name}</strong> • {formatProductLabel(mergeTarget)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleMergeProduct}
+                            disabled={merging || submitting}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors cursor-pointer disabled:opacity-50 shrink-0 flex items-center gap-1.5"
+                          >
+                            <GitMerge size={13} />
+                            <span>{merging ? "Moving..." : "Move into Selected"}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="sm:col-span-2 pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setIsModalOpen(false)}

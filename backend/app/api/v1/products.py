@@ -3,7 +3,7 @@ import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -17,14 +17,17 @@ from app.models.enums import SerialStatus, UserRole
 from app.models.inward import InwardBatch, InwardLine
 from app.models.outward import OutwardBatch, OutwardLine
 from app.models.product import Product
+from app.models.return_ import Return
 from app.models.serial import SerialNumber
 from app.models.shop import Shop
+from app.models.tally import TallyVoucherItem
 from app.models.user import User
 from app.schemas.product import (
     ProductCreate,
     BulkProductCreate,
     BulkProductCreateResponse,
     PaginatedProductResponse,
+    ProductMergeRequest,
     ProductResponse,
     ProductUpdate,
     ProductSerialItem,
@@ -604,6 +607,116 @@ async def update_product(
     )
 
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
+    return resp
+
+
+@router.post("/{product_id}/merge", response_model=ProductResponse)
+async def merge_products(
+    product_id: uuid.UUID,
+    req: ProductMergeRequest,
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ProductResponse:
+    """
+    Admin only: combine all data (serials, inward/outward history, returns, Tally bill links, stock)
+    from source `product_id` into `req.target_product_id`, then delete the source duplicate product.
+    """
+    if product_id == req.target_product_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot combine a model with itself.",
+        )
+
+    ordered_ids = sorted([product_id, req.target_product_id], key=str)
+    locked_res = await db.execute(
+        select(Product).where(Product.id.in_(ordered_ids)).with_for_update()
+    )
+    locked_by_id = {p.id: p for p in locked_res.scalars().all()}
+    source = locked_by_id.get(product_id)
+    target = locked_by_id.get(req.target_product_id)
+
+    if not source:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source product not found.")
+    if not target:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target product not found.")
+
+    # Move all child foreign-key references from source -> target
+    moved_counts: dict[str, int] = {}
+    for table_key, model_cls in (
+        ("serial_numbers", SerialNumber),
+        ("inward_batches", InwardBatch),
+        ("outward_batches", OutwardBatch),
+        ("outward_lines", OutwardLine),
+        ("returns", Return),
+        ("tally_voucher_items", TallyVoucherItem),
+    ):
+        res = await db.execute(
+            update(model_cls)
+            .where(model_cls.product_id == source.id)
+            .values(product_id=target.id)
+        )
+        moved_counts[table_key] = int(res.rowcount or 0)
+
+    # Combine stock quantities and preserve missing metadata on target
+    source_name = source.name
+    source_model = source.model
+    source_sku = source.sku
+    target.opening_stock_qty = max(0, int(target.opening_stock_qty or 0) + int(source.opening_stock_qty or 0))
+    target.current_stock_qty = max(0, int(target.current_stock_qty or 0) + int(source.current_stock_qty or 0))
+    target.has_had_inward = bool(target.has_had_inward or source.has_had_inward)
+    if target.tally_stock_qty is None and source.tally_stock_qty is not None:
+        target.tally_stock_qty = source.tally_stock_qty
+    if not target.tally_guid and source.tally_guid:
+        target.tally_guid = source.tally_guid
+    if not target.tally_part_number and source.tally_part_number:
+        target.tally_part_number = source.tally_part_number
+    if not target.description and source.description:
+        target.description = source.description
+
+    # Clear source SKU and delete source before inheriting SKU on target
+    source.sku = None
+    await db.delete(source)
+    await db.flush()
+
+    if not target.sku and source_sku:
+        target.sku = source_sku
+
+    audit = AuditLog(
+        user_id=admin.id,
+        action="PRODUCT_MERGED",
+        entity_type="product",
+        entity_id=str(target.id),
+        details={
+            "source_product_id": str(product_id),
+            "source_name": source_name,
+            "source_model": source_model,
+            "target_product_id": str(target.id),
+            "target_name": target.name,
+            "target_model": target.model,
+            "moved_counts": moved_counts,
+        },
+    )
+    db.add(audit)
+
+    await db.commit()
+    await db.refresh(target)
+
+    cat_res = await db.execute(select(Category).where(Category.id == target.category_id))
+    cat = cat_res.scalar_one_or_none()
+    dispatched_map = await _get_dispatched_counts_map(db, [target.id])
+    resp = _build_product_response(
+        target,
+        cat.name if cat else None,
+        bool(cat.has_dual_serial) if cat else False,
+        dispatched_map.get(target.id, 0),
+    )
+
+    await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
+    await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
+    await ws_manager.broadcast(
+        "stock_updated",
+        {"product_id": str(target.id), "current_stock_qty": target.current_stock_qty},
+    )
     return resp
 
 

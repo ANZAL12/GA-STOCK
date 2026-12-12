@@ -179,6 +179,8 @@ function autoInvalidateOnMutation(endpoint: string) {
   if (endpoint.includes("/products")) {
     apiCache.invalidate("/products");
     apiCache.invalidate("/reports");
+    apiCache.invalidate("/serials");
+    apiCache.invalidate("/outward");
   }
   if (endpoint.includes("/categories")) {
     apiCache.invalidate("/categories");
