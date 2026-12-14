@@ -835,11 +835,18 @@ class OfflineManager {
 
       final headers = <String, String>{
         'Content-Type': 'application/json',
-        if (api.deviceUid != null) 'X-Device-Uid': api.deviceUid!,
+        if (api.deviceUid != null) ...{
+          'X-Device-Uid': api.deviceUid!,
+          'X-Device-Id': api.deviceUid!,
+        },
         if (token != null) 'Authorization': 'Bearer $token',
       };
 
       final res = await http.get(uri, headers: headers).timeout(const Duration(seconds: 8));
+
+      if (res.statusCode == 403) {
+        api.handleForbiddenResponse(res);
+      }
 
       if (res.statusCode == 200) {
         final data = res.body.length > 16384

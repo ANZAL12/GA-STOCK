@@ -19,6 +19,8 @@ security_scheme = HTTPBearer(auto_error=False)
 async def get_current_user(
     auth: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security_scheme)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    x_device_id: Annotated[Optional[str], Header(alias="X-Device-Id")] = None,
+    x_device_uid: Annotated[Optional[str], Header(alias="X-Device-Uid")] = None,
 ) -> User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -49,6 +51,9 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is deactivated. Please contact admin.",
         )
+
+    # Enforce active device registration whenever a mobile device header is supplied
+    await get_current_device_optional(x_device_id=x_device_id, x_device_uid=x_device_uid, db=db)
     return user
 
 
@@ -65,45 +70,48 @@ async def require_admin(
 
 async def get_current_device_optional(
     x_device_id: Annotated[Optional[str], Header(alias="X-Device-Id")] = None,
+    x_device_uid: Annotated[Optional[str], Header(alias="X-Device-Uid")] = None,
     db: Annotated[AsyncSession, Depends(get_db)] = None,
 ) -> Optional[Device]:
     """
-    If X-Device-Id header is provided, verifies that the device is registered
-    and approved (is_active == True).
-    If header is not present (e.g. web desktop browser), returns None.
+    If X-Device-Id or X-Device-Uid header is provided, verifies that the device
+    is still registered and approved (is_active == True).
+    If neither header is present (e.g. web desktop browser), returns None.
     """
-    if not x_device_id:
+    raw_uid = (x_device_id or x_device_uid or "").strip()
+    if not raw_uid:
         return None
 
-    clean_uid = x_device_id.strip()
-    result = await db.execute(select(Device).where(Device.device_uid == clean_uid))
+    result = await db.execute(select(Device).where(Device.device_uid == raw_uid))
     device = result.scalar_one_or_none()
 
     if not device:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Device '{clean_uid}' is not registered. Please register the device first.",
+            detail=f"Device '{raw_uid}' has been removed or is not registered. Access revoked.",
         )
     if not device.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Device is awaiting administrator approval.",
+            detail="Device access has been revoked or is awaiting administrator approval.",
         )
     return device
 
 
 async def require_approved_device(
     x_device_id: Annotated[Optional[str], Header(alias="X-Device-Id")] = None,
+    x_device_uid: Annotated[Optional[str], Header(alias="X-Device-Uid")] = None,
     db: Annotated[AsyncSession, Depends(get_db)] = None,
 ) -> Device:
     """
     Strict requirement for mobile operations (like stock in / stock out scans).
-    Requires X-Device-Id header to be present and active.
+    Requires X-Device-Id or X-Device-Uid header to be present, registered, and active.
     """
-    if not x_device_id or not x_device_id.strip():
+    raw_uid = (x_device_id or x_device_uid or "").strip()
+    if not raw_uid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="X-Device-Id header is required for mobile operations.",
         )
-    device = await get_current_device_optional(x_device_id=x_device_id, db=db)
+    device = await get_current_device_optional(x_device_id=raw_uid, db=db)
     return device

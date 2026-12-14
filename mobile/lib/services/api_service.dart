@@ -62,6 +62,9 @@ class ApiService {
   /// Live notifier when the current logged in user account is deactivated / disabled by admin
   final ValueNotifier<String?> userDisabledNotifier = ValueNotifier<String?>(null);
 
+  /// Live notifier when the current device is deleted or deactivated by admin
+  final ValueNotifier<String?> deviceRevokedNotifier = ValueNotifier<String?>(null);
+
   Timer? _accountCheckTimer;
 
   void triggerUserDisabled([String? reason]) {
@@ -75,9 +78,37 @@ class ApiService {
     userDisabledNotifier.value = null;
   }
 
+  void triggerDeviceRevoked([String? reason]) {
+    final message = reason ?? 'This device has been removed or deactivated by the administrator.';
+    _isDeviceApproved = false;
+    SharedPreferences.getInstance()
+        .then((prefs) => prefs.setBool('device_approved', false))
+        .catchError((_) => false);
+    if (deviceRevokedNotifier.value != message) {
+      deviceRevokedNotifier.value = message;
+    }
+  }
+
+  void clearDeviceRevoked() {
+    deviceRevokedNotifier.value = null;
+  }
+
+  void handleForbiddenResponse(http.Response res) {
+    _checkResponseForDisabledUser(res);
+  }
+
   void _checkResponseForDisabledUser(http.Response res) {
     if (res.statusCode == 403) {
       final bodyStr = res.body.toLowerCase();
+      if (bodyStr.contains('device') &&
+          (bodyStr.contains('revoked') ||
+              bodyStr.contains('removed') ||
+              bodyStr.contains('not registered') ||
+              bodyStr.contains('awaiting') ||
+              bodyStr.contains('approval'))) {
+        triggerDeviceRevoked('This device has been removed or deactivated by the administrator.');
+        return;
+      }
       if (bodyStr.contains('deactivated') ||
           bodyStr.contains('disabled') ||
           bodyStr.contains('inactive user') ||
@@ -269,11 +300,34 @@ class ApiService {
     };
     if (_deviceUid != null) {
       headers['X-Device-Uid'] = _deviceUid!;
+      headers['X-Device-Id'] = _deviceUid!;
     }
     if (_accessToken != null) {
       headers['Authorization'] = 'Bearer $_accessToken';
     }
     return headers;
+  }
+
+  /// Read-only device status check (does not re-register a deleted device).
+  Future<bool> checkDeviceStatus() async {
+    if (_deviceUid == null) await init();
+    try {
+      final uri = Uri.parse('$_baseUrl/devices/status')
+          .replace(queryParameters: {'device_uid': _deviceUid!});
+      final res = await _client.get(uri, headers: {'Content-Type': 'application/json'}).timeout(const Duration(seconds: 4));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        _isDeviceApproved = data['registered'] == true && data['is_active'] == true;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('device_approved', _isDeviceApproved);
+        OfflineManager().markOnline();
+        return _isDeviceApproved;
+      }
+      return _isDeviceApproved;
+    } catch (_) {
+      OfflineManager().markOffline();
+      return _isDeviceApproved;
+    }
   }
 
   // --- DEVICE REGISTRATION & APPROVAL ---
@@ -648,6 +702,13 @@ class ApiService {
           (targetUsername != null && targetUsername == currentUsername) ||
           (targetUserId == null && targetUsername == null)) {
         triggerUserDisabled(data['message']?.toString() ?? 'Your user account has been deactivated by the administrator.');
+      }
+    } else if ((type == 'device_revoked' || type == 'DEVICE_REVOKED') && data is Map<String, dynamic>) {
+      final targetDeviceUid = data['device_uid']?.toString();
+      if (targetDeviceUid == _deviceUid || targetDeviceUid == 'ALL') {
+        triggerDeviceRevoked(
+          data['message']?.toString() ?? 'This device has been removed or deactivated by the administrator.',
+        );
       }
     }
   }

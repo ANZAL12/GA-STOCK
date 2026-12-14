@@ -692,6 +692,7 @@ class TallyBackgroundSyncService : Service() {
                 .addHeader("Authorization", "Bearer $authToken")
             if (!deviceUid.isNullOrBlank()) {
                 rb.addHeader("X-Device-Uid", deviceUid)
+                rb.addHeader("X-Device-Id", deviceUid)
             }
             return httpClient.newCall(rb.build()).execute()
         }
@@ -700,6 +701,15 @@ class TallyBackgroundSyncService : Service() {
             runReq(token).use { res ->
                 if (res.code == 200) {
                     return res.body?.string()
+                }
+                if (res.code == 403) {
+                    prefs.edit()
+                        .remove("flutter.access_token")
+                        .remove("flutter.refresh_token")
+                        .putBoolean("flutter.device_approved", false)
+                        .commit()
+                    stopSelf()
+                    return null
                 }
                 if (res.code == 401) {
                     val refreshed = refreshAccessToken()
@@ -716,6 +726,14 @@ class TallyBackgroundSyncService : Service() {
                 if (retryRes.code == 200) {
                     return retryRes.body?.string()
                 }
+                if (retryRes.code == 403) {
+                    prefs.edit()
+                        .remove("flutter.access_token")
+                        .remove("flutter.refresh_token")
+                        .putBoolean("flutter.device_approved", false)
+                        .commit()
+                    stopSelf()
+                }
             }
         } catch (e: Exception) {
             Log.d(TAG, "GET $url failed: ${e.message}")
@@ -726,14 +744,19 @@ class TallyBackgroundSyncService : Service() {
     private fun refreshAccessToken(): String? {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val refreshToken = prefs.getString("flutter.refresh_token", null) ?: return null
+        val deviceUid = prefs.getString("flutter.device_uid", null)
         val url = "${getBaseUrl()}/auth/refresh"
         val body = JSONObject().put("refresh_token", refreshToken)
             .toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
 
         try {
-            val req = Request.Builder().url(url).post(body).build()
-            httpClient.newCall(req).execute().use { res ->
+            val rb = Request.Builder().url(url).post(body)
+            if (!deviceUid.isNullOrBlank()) {
+                rb.addHeader("X-Device-Uid", deviceUid)
+                rb.addHeader("X-Device-Id", deviceUid)
+            }
+            httpClient.newCall(rb.build()).execute().use { res ->
                 if (res.code == 200) {
                     val json = JSONObject(res.body?.string() ?: return null)
                     val newToken = json.optString("access_token", "")
@@ -742,7 +765,13 @@ class TallyBackgroundSyncService : Service() {
                         return newToken
                     }
                 } else if (res.code == 401 || res.code == 403) {
-                    prefs.edit().remove("flutter.access_token").remove("flutter.refresh_token").commit()
+                    prefs.edit()
+                        .remove("flutter.access_token")
+                        .remove("flutter.refresh_token")
+                        .apply()
+                    if (res.code == 403) {
+                        prefs.edit().putBoolean("flutter.device_approved", false).commit()
+                    }
                     stopSelf()
                 }
             }

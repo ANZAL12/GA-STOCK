@@ -119,12 +119,12 @@ export const DevicesPage: React.FC = () => {
   };
 
   const handleDelete = async (d: Device) => {
-    const confirmMsg = `Permanently delete device "${d.label || d.device_uid.slice(0, 8)}"? This will remove it completely from the registry.`;
+    const confirmMsg = `Permanently delete device "${d.label || d.device_uid.slice(0, 8)}"? This will remove it from the registry and immediately revoke its access.`;
     if (!window.confirm(confirmMsg)) return;
 
     // Instantly remove device from UI table (0ms latency, no refresh needed)
     setDevices((prev) => prev.filter((item) => item.id !== d.id));
-    setSuccessMsg(`Device deleted.`);
+    setSuccessMsg(`Device deleted and access revoked.`);
 
     try {
       await apiRequest(`/devices/${d.id}`, { method: "DELETE" });
@@ -136,13 +136,13 @@ export const DevicesPage: React.FC = () => {
   };
 
   const handleDeleteAll = async () => {
-    const confirmMsg = `Are you sure you want to permanently delete ALL ${devices.length} registered mobile devices? All warehouse phones will need to re-register.`;
+    const confirmMsg = `Are you sure you want to permanently delete ALL ${devices.length} registered mobile devices? All warehouse phones will immediately lose access and need re-approval.`;
     if (!window.confirm(confirmMsg)) return;
 
     const previousDevices = [...devices];
     // Instantly clear the list from UI
     setDevices([]);
-    setSuccessMsg("All devices removed successfully.");
+    setSuccessMsg("All devices removed and access revoked.");
 
     try {
       await apiRequest("/devices", { method: "DELETE" });

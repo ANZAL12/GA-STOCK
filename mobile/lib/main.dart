@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'screens/device_approval_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/api_service.dart';
@@ -67,11 +68,13 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
   void initState() {
     super.initState();
     ApiService().userDisabledNotifier.addListener(_onUserDisabledChanged);
+    ApiService().deviceRevokedNotifier.addListener(_onDeviceRevokedChanged);
   }
 
   @override
   void dispose() {
     ApiService().userDisabledNotifier.removeListener(_onUserDisabledChanged);
+    ApiService().deviceRevokedNotifier.removeListener(_onDeviceRevokedChanged);
     super.dispose();
   }
 
@@ -80,13 +83,24 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
     if (reason != null && !_isDialogOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !_isDialogOpen && ApiService().userDisabledNotifier.value != null) {
-          _showForcedSignoutDialog(ApiService().userDisabledNotifier.value!);
+          _showForcedSignoutDialog(ApiService().userDisabledNotifier.value!, isDeviceRevoked: false);
         }
       });
     }
   }
 
-  void _showForcedSignoutDialog(String reason) {
+  void _onDeviceRevokedChanged() {
+    final reason = ApiService().deviceRevokedNotifier.value;
+    if (reason != null && !_isDialogOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_isDialogOpen && ApiService().deviceRevokedNotifier.value != null) {
+          _showForcedSignoutDialog(ApiService().deviceRevokedNotifier.value!, isDeviceRevoked: true);
+        }
+      });
+    }
+  }
+
+  void _showForcedSignoutDialog(String reason, {required bool isDeviceRevoked}) {
     final ctx = rootNavigatorKey.currentContext;
     if (ctx == null) return;
     _isDialogOpen = true;
@@ -123,9 +137,9 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                const Text(
-                  'Account Deactivated',
-                  style: TextStyle(
+                Text(
+                  isDeviceRevoked ? 'Device Access Revoked' : 'Account Deactivated',
+                  style: const TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.w800,
                     color: Color(0xFF0F172A),
@@ -149,9 +163,11 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
                     color: const Color(0xFFF1F5F9),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Text(
-                    'Warehouse scanning & stock access suspended.',
-                    style: TextStyle(
+                  child: Text(
+                    isDeviceRevoked
+                        ? 'Hardware device authorization suspended.'
+                        : 'Warehouse scanning & stock access suspended.',
+                    style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
                       color: Color(0xFF475569),
@@ -173,9 +189,9 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
                       ),
                     ),
                     icon: const Icon(Icons.logout_rounded, size: 18),
-                    label: const Text(
-                      'Forced Sign Out',
-                      style: TextStyle(
+                    label: Text(
+                      isDeviceRevoked ? 'Exit Session' : 'Forced Sign Out',
+                      style: const TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w700,
                       ),
@@ -184,11 +200,16 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
                       _isDialogOpen = false;
                       await ApiService().logout();
                       ApiService().clearUserDisabled();
+                      ApiService().clearDeviceRevoked();
                       if (dialogCtx.mounted) {
                         Navigator.of(dialogCtx, rootNavigator: true).pop();
                       }
                       rootNavigatorKey.currentState?.pushAndRemoveUntil(
-                        MaterialPageRoute(builder: (_) => const LoginScreen()),
+                        MaterialPageRoute(
+                          builder: (_) => isDeviceRevoked
+                              ? const DeviceApprovalScreen()
+                              : const LoginScreen(),
+                        ),
                         (route) => false,
                       );
                     },

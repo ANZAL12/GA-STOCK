@@ -26,10 +26,25 @@ class _SplashScreenState extends State<SplashScreen> {
 
     if (!mounted) return;
 
-    // 1. If previously logged in, ALWAYS direct directly to HomeScreen, even if network is down
+    // 1. If previously logged in, verify device is still approved (online) without re-registering deleted devices
     if (api.isAuthenticated) {
-      // Trigger background check if network is available without blocking navigation
-      api.checkOrRegisterDevice().catchError((_) => false);
+      bool stillApproved = api.isDeviceApproved;
+      try {
+        stillApproved = await api.checkDeviceStatus().timeout(const Duration(seconds: 3));
+      } catch (_) {
+        stillApproved = api.isDeviceApproved;
+      }
+
+      if (!mounted) return;
+      if (!stillApproved) {
+        await api.logout();
+        if (!mounted) return;
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => const DeviceApprovalScreen()),
+        );
+        return;
+      }
 
       Navigator.pushReplacement(
         context,

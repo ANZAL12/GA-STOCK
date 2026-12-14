@@ -26,10 +26,10 @@ async def login(
     req: LoginRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
     x_device_id: Annotated[Optional[str], Header(alias="X-Device-Id")] = None,
+    x_device_uid: Annotated[Optional[str], Header(alias="X-Device-Uid")] = None,
 ) -> TokenResponse:
-    # 1. If request is from mobile (X-Device-Id supplied), enforce device approval
-    if x_device_id and x_device_id.strip():
-        await get_current_device_optional(x_device_id=x_device_id, db=db)
+    # 1. If request is from mobile, enforce device registration & approval
+    await get_current_device_optional(x_device_id=x_device_id, x_device_uid=x_device_uid, db=db)
 
     # 2. Authenticate user
     clean_username = req.username.strip()
@@ -64,7 +64,10 @@ async def login(
 async def refresh_token(
     req: RefreshTokenRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
+    x_device_id: Annotated[Optional[str], Header(alias="X-Device-Id")] = None,
+    x_device_uid: Annotated[Optional[str], Header(alias="X-Device-Uid")] = None,
 ) -> dict:
+    await get_current_device_optional(x_device_id=x_device_id, x_device_uid=x_device_uid, db=db)
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired refresh token",
