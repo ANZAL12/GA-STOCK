@@ -182,6 +182,19 @@ export interface TodayTimelineItem {
   description: string;
 }
 
+export interface RecentActivityItem {
+  id: string;
+  timestamp: string;
+  action: string;
+  title: string;
+  serial_number: string;
+  product_name: string;
+  model?: string | null;
+  shop_name?: string | null;
+  user_name: string;
+  dot_color: "green" | "amber" | "red" | "indigo";
+}
+
 export interface SerialHistoryItem {
   id: string;
   created_at: string;

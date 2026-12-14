@@ -2,6 +2,7 @@ import React, { Suspense, lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider } from "./context/AuthContext";
 import { ProtectedLayout } from "./components/ProtectedRoute";
+import { StartupIntro } from "./components/StartupIntro";
 
 const LoginPage = lazy(() => import("./pages/LoginPage").then(m => ({ default: m.LoginPage })));
 const OverviewPage = lazy(() => import("./pages/OverviewPage").then(m => ({ default: m.OverviewPage })));
@@ -25,6 +26,7 @@ const PageLoadingFallback: React.FC = () => (
 export const App: React.FC = () => {
   return (
     <AuthProvider>
+      <StartupIntro />
       <BrowserRouter>
         <Suspense fallback={<PageLoadingFallback />}>
           <Routes>

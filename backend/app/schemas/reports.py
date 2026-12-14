@@ -53,3 +53,18 @@ class TodayTimelineItem(BaseModel):
     user_name: str
     dot_color: str  # "green" | "amber" | "red" | "indigo"
     description: str
+
+
+class RecentActivityItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    timestamp: datetime
+    action: str
+    title: str
+    serial_number: str
+    product_name: str
+    model: Optional[str] = None
+    shop_name: Optional[str] = None
+    user_name: str
+    dot_color: str  # "green" | "amber" | "red" | "indigo"

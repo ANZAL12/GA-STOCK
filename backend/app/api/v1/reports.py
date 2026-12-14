@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.api.deps import get_current_user
 from app.core.timezone import format_ist_time, today_ist
@@ -22,6 +23,7 @@ from app.models.user import User
 from app.schemas.reports import (
     NeedsAttentionPills,
     OverviewSummaryResponse,
+    RecentActivityItem,
     StockByModelItem,
     TodayTimelineItem,
 )
@@ -74,7 +76,7 @@ async def get_overview(
     - Today pills: In today, Out today, Recorded only today
     - Bottom 'Needs attention' pills
     """
-    today = date.today()
+    today = today_ist()
 
     # 1. Combined SerialNumber status metrics in a single database aggregation
     res_sn = await db.execute(
@@ -342,6 +344,78 @@ async def get_today_timeline(
                 user_name=u_name,
                 dot_color=dot,
                 description=desc,
+            )
+        )
+    return items
+
+
+@router.get("/recent-activity", response_model=list[RecentActivityItem])
+async def get_recent_activity(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: int = Query(10, ge=1, le=50),
+) -> list[RecentActivityItem]:
+    """
+    Lightweight latest stock movements across inward, outward, returns, and inspections.
+    Uses the indexed SerialHistory.created_at column with LIMIT for sub-millisecond reads.
+    """
+    serial_product = aliased(Product)
+    outward_product = aliased(Product)
+
+    query = (
+        select(
+            SerialHistory,
+            Shop.name.label("shop_name"),
+            User.full_name.label("user_name"),
+            func.coalesce(serial_product.name, outward_product.name).label("product_name"),
+            func.coalesce(serial_product.model, outward_product.model).label("product_model"),
+        )
+        .outerjoin(Shop, SerialHistory.shop_id == Shop.id)
+        .join(User, SerialHistory.user_id == User.id)
+        .outerjoin(SerialNumber, SerialHistory.serial_number_id == SerialNumber.id)
+        .outerjoin(serial_product, SerialNumber.product_id == serial_product.id)
+        .outerjoin(OutwardBatch, SerialHistory.outward_batch_id == OutwardBatch.id)
+        .outerjoin(outward_product, OutwardBatch.product_id == outward_product.id)
+        .order_by(SerialHistory.created_at.desc())
+        .limit(limit)
+    )
+    rows = (await db.execute(query)).all()
+
+    items: list[RecentActivityItem] = []
+    for h, s_name, u_name, p_name, p_model in rows:
+        if h.action == HistoryAction.inward_recorded:
+            dot = "green"
+            title = "Stock Received"
+        elif h.action in (
+            HistoryAction.dispatched_matched,
+            HistoryAction.dispatched_unmatched,
+            HistoryAction.dispatched_flagged,
+        ):
+            dot = "amber"
+            title = "Stock Dispatched"
+        elif h.action == HistoryAction.returned:
+            dot = "indigo"
+            title = "Stock Returned"
+        elif h.action == HistoryAction.inspected:
+            dot = "green" if h.to_status == SerialStatus.available else "red"
+            title = "Serial Inspected"
+        else:
+            dot = "red"
+            status_txt = h.to_status.value.replace("_", " ").title() if h.to_status else "Updated"
+            title = f"Marked {status_txt}"
+
+        items.append(
+            RecentActivityItem(
+                id=h.id,
+                timestamp=h.created_at,
+                action=h.action.value,
+                title=title,
+                serial_number=h.serial_text,
+                product_name=p_name or "Appliance",
+                model=p_model,
+                shop_name=s_name,
+                user_name=u_name,
+                dot_color=dot,
             )
         )
     return items
