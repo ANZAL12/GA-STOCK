@@ -691,16 +691,23 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
         ? bill.vehicleNumber!.trim()
         : ((!isRefBillNo && rawRef.isNotEmpty) ? rawRef : 'Direct / Local');
 
+    const lineWidth = 0.25 * PdfPageFormat.mm;
+
     return pw.Container(
       decoration: pw.BoxDecoration(
-        border: pw.Border.all(color: black, width: 0.25),
+        border: pw.Border.all(color: black, width: lineWidth),
       ),
       child: pw.Column(
         crossAxisAlignment: pw.CrossAxisAlignment.stretch,
         children: [
           // Title Banner
-          pw.Padding(
+          pw.Container(
             padding: const pw.EdgeInsets.symmetric(vertical: 4),
+            decoration: const pw.BoxDecoration(
+              border: pw.Border(
+                bottom: pw.BorderSide(color: black, width: lineWidth),
+              ),
+            ),
             child: pw.Column(
               children: [
                 pw.Text(
@@ -725,11 +732,10 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
               ],
             ),
           ),
-          pw.Divider(thickness: 0.25, color: black, height: 1),
           // Split Row: Consignor/Consignee (left) vs Voucher Meta (right)
           pw.Table(
             border: const pw.TableBorder(
-              verticalInside: pw.BorderSide(color: black, width: 0.25),
+              verticalInside: pw.BorderSide(color: black, width: lineWidth),
             ),
             columnWidths: const {
               0: pw.FlexColumnWidth(98),
@@ -743,8 +749,13 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
                     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
                     children: [
                       // Consignor / Dispatcher
-                      pw.Padding(
+                      pw.Container(
                         padding: const pw.EdgeInsets.fromLTRB(6, 4, 6, 4),
+                        decoration: const pw.BoxDecoration(
+                          border: pw.Border(
+                            bottom: pw.BorderSide(color: black, width: lineWidth),
+                          ),
+                        ),
                         child: pw.Column(
                           crossAxisAlignment: pw.CrossAxisAlignment.start,
                           children: [
@@ -796,7 +807,6 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
                           ],
                         ),
                       ),
-                      pw.Divider(thickness: 0.25, color: black, height: 1),
                       // Consignee / Buyer (Dispatch To)
                       pw.Padding(
                         padding: const pw.EdgeInsets.fromLTRB(6, 4, 6, 4),
@@ -957,13 +967,15 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
 
   pw.Widget _pdfModelsTable(BillDetail bill) {
     const headerBg = PdfColor.fromInt(0xFFF2F2F2);
+    const outerW = 0.25 * PdfPageFormat.mm;
+    const innerW = 0.2 * PdfPageFormat.mm;
     const border = pw.TableBorder(
-      top: pw.BorderSide(color: PdfColors.black, width: 0.25),
-      bottom: pw.BorderSide(color: PdfColors.black, width: 0.25),
-      left: pw.BorderSide(color: PdfColors.black, width: 0.25),
-      right: pw.BorderSide(color: PdfColors.black, width: 0.25),
-      horizontalInside: pw.BorderSide(color: PdfColors.black, width: 0.2),
-      verticalInside: pw.BorderSide(color: PdfColors.black, width: 0.2),
+      top: pw.BorderSide(color: PdfColors.black, width: outerW),
+      bottom: pw.BorderSide(color: PdfColors.black, width: outerW),
+      left: pw.BorderSide(color: PdfColors.black, width: outerW),
+      right: pw.BorderSide(color: PdfColors.black, width: outerW),
+      horizontalInside: pw.BorderSide(color: PdfColors.black, width: innerW),
+      verticalInside: pw.BorderSide(color: PdfColors.black, width: innerW),
     );
 
     final rows = <pw.TableRow>[
@@ -1047,11 +1059,11 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
       pw.SizedBox(height: 2 * PdfPageFormat.mm),
       pw.Table(
         border: const pw.TableBorder(
-          top: pw.BorderSide(color: black, width: 0.25),
-          bottom: pw.BorderSide(color: black, width: 0.25),
-          left: pw.BorderSide(color: black, width: 0.25),
-          right: pw.BorderSide(color: black, width: 0.25),
-          verticalInside: pw.BorderSide(color: black, width: 0.25),
+          top: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+          bottom: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+          left: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+          right: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+          verticalInside: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
         ),
         columnWidths: const {
           0: pw.FlexColumnWidth(156),
@@ -1129,11 +1141,11 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
       widgets.add(
         pw.Table(
           border: const pw.TableBorder(
-            top: pw.BorderSide(color: black, width: 0.25),
-            bottom: pw.BorderSide(color: black, width: 0.25),
-            left: pw.BorderSide(color: black, width: 0.25),
-            right: pw.BorderSide(color: black, width: 0.25),
-            verticalInside: pw.BorderSide(color: black, width: 0.25),
+            top: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+            bottom: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+            left: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+            right: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+            verticalInside: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
           ),
           columnWidths: const {
             0: pw.FlexColumnWidth(156),
@@ -1199,10 +1211,13 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
         widgets.add(
           pw.Table(
             border: const pw.TableBorder(
-              left: pw.BorderSide(color: black, width: 0.25),
-              right: pw.BorderSide(color: black, width: 0.25),
-              bottom: pw.BorderSide(color: black, width: 0.25),
+              left: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+              right: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+              bottom: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
             ),
+            columnWidths: const {
+              0: pw.FlexColumnWidth(1),
+            },
             children: serialTableRows,
           ),
         );
@@ -1213,9 +1228,9 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
             decoration: const pw.BoxDecoration(
               color: PdfColors.white,
               border: pw.Border(
-                left: pw.BorderSide(color: black, width: 0.25),
-                right: pw.BorderSide(color: black, width: 0.25),
-                bottom: pw.BorderSide(color: black, width: 0.25),
+                left: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+                right: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
+                bottom: pw.BorderSide(color: black, width: 0.25 * PdfPageFormat.mm),
               ),
             ),
             padding: const pw.EdgeInsets.fromLTRB(8, 4, 8, 5),
@@ -1240,7 +1255,7 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
   pw.Widget _pdfSignatureBlock() {
     const black = PdfColors.black;
     return pw.Table(
-      border: pw.TableBorder.all(color: black, width: 0.25),
+      border: pw.TableBorder.all(color: black, width: 0.25 * PdfPageFormat.mm),
       columnWidths: const {
         0: pw.FlexColumnWidth(105),
         1: pw.FlexColumnWidth(81),

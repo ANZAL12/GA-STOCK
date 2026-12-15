@@ -225,7 +225,76 @@ class _UserDisabledWatcherState extends State<UserDisabledWatcher> {
 
   @override
   Widget build(BuildContext context) {
-    return widget.child;
+    final scanner = HardwareScannerService();
+    return Stack(
+      children: [
+        widget.child,
+        ValueListenableBuilder<bool>(
+          valueListenable: scanner.isWaitingForScan,
+          builder: (context, isWaiting, _) {
+            if (!isWaiting) return const SizedBox.shrink();
+            return Positioned(
+              top: MediaQuery.of(context).padding.top + 12,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(
+                  child: Material(
+                    color: Colors.transparent,
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: scanner.receivingCharCount,
+                      builder: (context, charCount, _) {
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1E1B4B),
+                            borderRadius: BorderRadius.circular(24),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.18),
+                                blurRadius: 12,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    Colors.white,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                'Reading full serial... ($charCount)',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
   }
 }
 

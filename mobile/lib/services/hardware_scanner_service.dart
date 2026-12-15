@@ -26,10 +26,15 @@ class HardwareScannerService {
   final StringBuffer _buffer = StringBuffer();
   DateTime? _lastKeystrokeTime;
   DateTime? _lastBurstEndTime;
+  bool _hasTerminatorInBurst = false;
   Timer? _burstTimer;
   bool _initialized = false;
   bool _isEnabled = true;
   bool isMismatchActive = false;
+
+  /// Live wait-state notifiers while characters are streaming in from hardware
+  final ValueNotifier<bool> isWaitingForScan = ValueNotifier<bool>(false);
+  final ValueNotifier<int> receivingCharCount = ValueNotifier<int>(0);
 
   bool get isEnabled => _isEnabled;
   set isEnabled(bool value) {
@@ -61,7 +66,13 @@ class HardwareScannerService {
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
-    if (call.method == 'onBarcodeScanned') {
+    if (call.method == 'onScanReceiving') {
+      final args = call.arguments as Map?;
+      final active = args?['active'] == true;
+      final length = (args?['length'] as num?)?.toInt() ?? 0;
+      _updateWaitState(active, length);
+    } else if (call.method == 'onBarcodeScanned') {
+      _updateWaitState(false, 0);
       final barcode = call.arguments?.toString();
       if (barcode != null && barcode.isNotEmpty) {
         debugPrint('[HardwareScannerService] Received barcode from native Android: $barcode');
@@ -71,12 +82,23 @@ class HardwareScannerService {
     return null;
   }
 
+  void _updateWaitState(bool active, int length) {
+    if (isWaitingForScan.value != active) {
+      isWaitingForScan.value = active;
+    }
+    if (receivingCharCount.value != length) {
+      receivingCharCount.value = length;
+    }
+  }
+
   /// Clears any pending or partial keystroke buffer and resets burst timer
   void clearBuffer() {
     _burstTimer?.cancel();
     _burstTimer = null;
     _buffer.clear();
     _lastKeystrokeTime = null;
+    _hasTerminatorInBurst = false;
+    _updateWaitState(false, 0);
     try {
       _nativeChannel.invokeMethod('clearBuffer');
     } catch (_) {}
@@ -202,10 +224,11 @@ class HardwareScannerService {
       return true; // 100% swallowed: never pop screen or exit unexpectedly
     }
 
-    // 2. Discard stale partial buffer if gap between keystrokes exceeds 3000ms
+    // 2. Discard stale partial buffer if gap between keystrokes exceeds 4000ms
     if (_lastKeystrokeTime != null &&
-        now.difference(_lastKeystrokeTime!).inMilliseconds > 3000) {
+        now.difference(_lastKeystrokeTime!).inMilliseconds > 4000) {
       _buffer.clear();
+      _hasTerminatorInBurst = false;
     }
 
     // Drop any stray focus immediately on first keystroke so IME never consumes keys
@@ -217,7 +240,7 @@ class HardwareScannerService {
       }
     }
 
-    // 3. Check for Terminator Keys (Enter / NumpadEnter / Carriage Return / LineFeed)
+    // 3. Check for Terminator Keys (Enter / Numpad Enter / Carriage Return / LineFeed)
     // NOTE: We deliberately DO NOT treat Tab as a terminator because many 2.4GHz
     // scanners transmit 2D or multi-field barcodes with an embedded Tab.
     final bool isTerminator = key == LogicalKeyboardKey.enter ||
@@ -229,10 +252,11 @@ class HardwareScannerService {
 
     if (isTerminator) {
       _lastKeystrokeTime = now;
+      _hasTerminatorInBurst = true;
       _buffer.write('\n');
-      // Terminator received: scan is complete.
-      // Use fast 25ms micro-window to ensure trailing CR/LF arrives without user-perceptible delay.
-      _scheduleBurstCompletion(delayMs: 25);
+      _updateWaitState(true, _buffer.length);
+      // Terminator received: wait 140ms settle window so any trailing HID packets arrive intact.
+      _scheduleBurstCompletion(delayMs: 140);
       return true; // Swallowed completely
     }
 
@@ -241,14 +265,16 @@ class HardwareScannerService {
     if (char != null && char.isNotEmpty) {
       _lastKeystrokeTime = now;
       _buffer.write(char);
+      _updateWaitState(true, _buffer.length);
 
-      // Auto-assembly fallback:
-      // Adaptive quiet window to accommodate Bluetooth HID / 2.4GHz cold-start wake-up jitter:
-      // Keep a generous 2000ms window across the entire cold burst so link negotiation pauses
-      // never split or drop characters on the first scan. Scanners with Enter still finish in 25ms.
+      // Wait-state quiet window:
+      // Hold generously when no Enter terminator has arrived yet so Bluetooth/2.4GHz RF
+      // retransmission pauses never split or cut off characters.
       final bool isCold = _lastBurstEndTime == null ||
           now.difference(_lastBurstEndTime!).inMilliseconds > 5000;
-      final int delay = isCold ? 2000 : (_buffer.length < 6 ? 750 : 450);
+      final int delay = _hasTerminatorInBurst
+          ? 140
+          : ((isCold || _buffer.length < 6) ? 2400 : 1100);
       _scheduleBurstCompletion(delayMs: delay);
     }
 
@@ -273,9 +299,12 @@ class HardwareScannerService {
     _burstTimer = null;
     _lastKeystrokeTime = null;
     _lastBurstEndTime = DateTime.now();
+    final bool terminated = _hasTerminatorInBurst;
+    _hasTerminatorInBurst = false;
 
     final raw = _buffer.toString();
     _buffer.clear();
+    _updateWaitState(false, 0);
 
     if (raw.trim().isEmpty) return;
 
@@ -288,8 +317,9 @@ class HardwareScannerService {
           .replaceAll(RegExp(r'[\x00-\x1F\x7F-\x9F]'), '')
           .trim()
           .toUpperCase();
-      // Only process valid barcode tokens (length >= 2, ignore empty chunks)
-      if (clean.length >= 2) {
+      // Require >= 4 chars if finalized by timeout without Enter; >= 2 if explicitly terminated
+      final int minLen = terminated ? 2 : 4;
+      if (clean.length >= minLen) {
         _enqueueBarcode(clean);
       }
     }

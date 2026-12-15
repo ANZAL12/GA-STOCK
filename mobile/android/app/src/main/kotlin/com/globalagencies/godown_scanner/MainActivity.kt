@@ -34,10 +34,10 @@ class MainActivity : FlutterActivity() {
     private var isVolumePressed = false
 
     private var isScannerEnabled = true
-    private var isNativeShiftDown = false
     private val scannerBuffer = StringBuilder()
     private var lastKeystrokeTime: Long = 0L
     private var lastBurstEndTime: Long = 0L
+    private var hasTerminatorInBurst = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var burstRunnable: Runnable? = null
 
@@ -175,12 +175,27 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun notifyScanReceiving(active: Boolean, length: Int) {
+        runOnUiThread {
+            try {
+                scannerChannel?.invokeMethod(
+                    "onScanReceiving",
+                    mapOf("active" to active, "length" to length)
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun clearScannerBuffer() {
         burstRunnable?.let { mainHandler.removeCallbacks(it) }
         burstRunnable = null
+        val hadData = scannerBuffer.isNotEmpty()
         scannerBuffer.setLength(0)
         lastKeystrokeTime = 0L
-        isNativeShiftDown = false
+        hasTerminatorInBurst = false
+        if (hadData) {
+            notifyScanReceiving(false, 0)
+        }
     }
 
     private fun finalizeScannerBurst() {
@@ -188,17 +203,22 @@ class MainActivity : FlutterActivity() {
         burstRunnable = null
         lastKeystrokeTime = 0L
         lastBurstEndTime = System.currentTimeMillis()
-        isNativeShiftDown = false
+        val terminated = hasTerminatorInBurst
+        hasTerminatorInBurst = false
 
         val raw = scannerBuffer.toString()
         scannerBuffer.setLength(0)
+        notifyScanReceiving(false, 0)
 
         if (raw.isBlank()) return
 
         val lines = raw.split(Regex("[\r\n]+"))
         for (line in lines) {
             val clean = line.replace(Regex("[\\x00-\\x1F\\x7F-\\x9F]"), "").trim().uppercase()
-            if (clean.length >= 2) {
+            // Require >= 4 chars when burst ended by timeout without Enter to avoid stray fragments;
+            // allow >= 2 chars when explicitly terminated by Enter/CR/LF.
+            val minLen = if (terminated) 2 else 4
+            if (clean.length >= minLen) {
                 runOnUiThread {
                     scannerChannel?.invokeMethod("onBarcodeScanned", clean)
                 }
@@ -213,15 +233,16 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun determineQuietWindow(): Long {
-        // Cold-start Bluetooth / 2.4GHz wake-up adaptive safety window:
-        // Keep a generous 2000ms window across the entire first/cold burst so radio
-        // link negotiation gaps never split or drop characters on the first scan.
-        // Scanners with an Enter terminator still finalize immediately in 25ms.
+        // Wait-state quiet windows (only used if the scanner hasn't sent Enter yet):
+        // Hold generously so Bluetooth / 2.4GHz RF retransmission pauses never cut off characters.
+        // Scanners that send Enter finalize cleanly after a 140ms trailing-packet settle wait.
+        if (hasTerminatorInBurst) {
+            return 140L
+        }
         val cold = lastBurstEndTime == 0L || (System.currentTimeMillis() - lastBurstEndTime > 5000L)
         return when {
-            cold -> 2000L
-            scannerBuffer.length < 6 -> 750L
-            else -> 450L
+            cold || scannerBuffer.length < 6 -> 2400L
+            else -> 1100L
         }
     }
 
@@ -268,10 +289,6 @@ class MainActivity : FlutterActivity() {
 
         // Consume UP events for scanner keys so trailing events never reach UI
         if (event.action == KeyEvent.ACTION_UP) {
-            if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
-                isNativeShiftDown = false
-                return true
-            }
             if (isPotentialScannerKey(event)) {
                 return true
             }
@@ -283,19 +300,28 @@ class MainActivity : FlutterActivity() {
             val characters = event.characters
             if (!characters.isNullOrEmpty()) {
                 val now = System.currentTimeMillis()
-                if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 3000) {
+                if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 4000) {
                     scannerBuffer.setLength(0)
+                    hasTerminatorInBurst = false
                 }
                 lastKeystrokeTime = now
                 scannerBuffer.append(characters)
-                val hasTerminator = characters.contains('\n') || characters.contains('\r')
-                scheduleBurstCompletion(if (hasTerminator) 25L else determineQuietWindow())
+                if (characters.contains('\n') || characters.contains('\r')) {
+                    hasTerminatorInBurst = true
+                }
+                notifyScanReceiving(true, scannerBuffer.length)
+                scheduleBurstCompletion(determineQuietWindow())
                 return true
             }
         }
 
         if (event.action != KeyEvent.ACTION_DOWN) {
             return super.dispatchKeyEvent(event)
+        }
+
+        // Ignore Android key-repeat events (delayed HID ACTION_UP would otherwise duplicate chars)
+        if (event.repeatCount > 0) {
+            return true
         }
 
         // Hide soft keyboard once at the start of a burst without clearing FlutterView focus
@@ -307,11 +333,7 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Track and ignore modifier-only keys (Shift, Ctrl, Alt, CapsLock, NumLock)
-        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
-            isNativeShiftDown = true
-            return true
-        }
+        // Ignore modifier-only keys (Shift, Ctrl, Alt, CapsLock, NumLock) — rely on per-event metaState
         if (isModifierKey(keyCode)) {
             return true
         }
@@ -323,8 +345,9 @@ class MainActivity : FlutterActivity() {
         }
 
         val now = System.currentTimeMillis()
-        if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 3000) {
+        if (lastKeystrokeTime != 0L && now - lastKeystrokeTime > 4000) {
             scannerBuffer.setLength(0)
+            hasTerminatorInBurst = false
         }
 
         // Check for Terminator Keys (Enter / Numpad Enter / \n / \r)
@@ -335,18 +358,33 @@ class MainActivity : FlutterActivity() {
 
         if (isTerminator) {
             lastKeystrokeTime = now
+            hasTerminatorInBurst = true
             scannerBuffer.append('\n')
-            // Fast 25ms finalization on Enter - immediate response!
-            scheduleBurstCompletion(25)
+            notifyScanReceiving(true, scannerBuffer.length)
+            // Wait 140ms settle window in case trailing HID packets or CR/LF arrive slightly behind
+            scheduleBurstCompletion(140L)
             return true
         }
 
-        // Extract character
+        // Handle multi-char string if provided on ACTION_DOWN, otherwise single character extraction
+        val rawChars = event.characters
+        if (!rawChars.isNullOrEmpty()) {
+            lastKeystrokeTime = now
+            scannerBuffer.append(rawChars)
+            if (rawChars.contains('\n') || rawChars.contains('\r')) {
+                hasTerminatorInBurst = true
+            }
+            notifyScanReceiving(true, scannerBuffer.length)
+            scheduleBurstCompletion(determineQuietWindow())
+            return true
+        }
+
+        // Extract single character
         val char = extractChar(event)
         if (char != null) {
             lastKeystrokeTime = now
             scannerBuffer.append(char)
-            // Use cold-start adaptive safety window (650ms for first few characters, 350ms once rolling)
+            notifyScanReceiving(true, scannerBuffer.length)
             scheduleBurstCompletion(determineQuietWindow())
             return true
         }
@@ -432,8 +470,8 @@ class MainActivity : FlutterActivity() {
             KeyEvent.KEYCODE_NUMPAD_EQUALS -> return '='
         }
 
-        val isShift = isNativeShiftDown || event.isShiftPressed || (event.metaState and KeyEvent.META_SHIFT_ON != 0)
-        val effectiveMeta = event.metaState or (if (isNativeShiftDown) KeyEvent.META_SHIFT_ON else 0)
+        val isShift = event.isShiftPressed || (event.metaState and KeyEvent.META_SHIFT_ON != 0)
+        val effectiveMeta = event.metaState
 
         // 2. Direct Unicode with effective metaState (Shift, Alt, etc.)
         val uWithMeta = event.getUnicodeChar(effectiveMeta)
