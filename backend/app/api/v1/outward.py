@@ -1997,7 +1997,7 @@ async def list_outward_bills_paginated(
     )
 
 
-@router.get("/bills/{bill_number}", response_model=BillDetailResponse)
+@router.get("/bills/{bill_number:path}", response_model=BillDetailResponse)
 async def get_outward_bill_detail(
     bill_number: str,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -2188,7 +2188,7 @@ async def get_outward_bill_detail(
     )
 
 
-@router.post("/bills/{bill_number}/cancel", response_model=CancelBillResponse)
+@router.post("/bills/{bill_number:path}/cancel", response_model=CancelBillResponse)
 async def cancel_outward_bill(
     bill_number: str,
     req: CancelBillRequest,
@@ -2377,7 +2377,7 @@ async def cancel_outward_bill(
     )
 
 
-@router.patch("/bills/{bill_number}", response_model=UpdateBillResponse)
+@router.patch("/bills/{bill_number:path}", response_model=UpdateBillResponse)
 async def update_outward_bill(
     bill_number: str,
     req: UpdateBillRequest,
@@ -2448,7 +2448,7 @@ async def update_outward_bill(
     )
 
 
-@router.delete("/bills/{bill_number}", response_model=DeleteBillResponse)
+@router.delete("/bills/{bill_number:path}", response_model=DeleteBillResponse)
 async def delete_outward_bill(
     bill_number: str,
     admin: Annotated[User, Depends(require_admin)],

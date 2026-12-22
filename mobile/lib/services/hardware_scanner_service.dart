@@ -1,5 +1,6 @@
 
 import 'dart:async';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'sound_service.dart';
@@ -35,6 +36,8 @@ class HardwareScannerService {
   /// Live wait-state notifiers while characters are streaming in from hardware
   final ValueNotifier<bool> isWaitingForScan = ValueNotifier<bool>(false);
   final ValueNotifier<int> receivingCharCount = ValueNotifier<int>(0);
+  final ValueNotifier<String?> scanErrorMessage = ValueNotifier<String?>(null);
+  Timer? _scanErrorTimer;
 
   bool get isEnabled => _isEnabled;
   set isEnabled(bool value) {
@@ -59,7 +62,11 @@ class HardwareScannerService {
 
   void init() {
     if (_initialized) return;
-    HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    // On Android, MainActivity Pre-IME interceptor is the single authoritative key pipeline
+    // (avoids dual native+Dart pipelines splitting a scan).
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    }
     _nativeChannel.setMethodCallHandler(_handleNativeCall);
     _initialized = true;
     debugPrint('[HardwareScannerService] Initialized - native Android & Dart scan queue active');
@@ -71,8 +78,22 @@ class HardwareScannerService {
       final active = args?['active'] == true;
       final length = (args?['length'] as num?)?.toInt() ?? 0;
       _updateWaitState(active, length);
+    } else if (call.method == 'onScanCorrupted') {
+      _updateWaitState(false, 0);
+      final msg = call.arguments?.toString() ?? 'Incomplete scan — please scan again.';
+      debugPrint('[HardwareScannerService] Corrupted burst discarded: $msg');
+      try {
+        SoundService().playErrorSound();
+        HapticFeedback.heavyImpact();
+      } catch (_) {}
+      scanErrorMessage.value = msg;
+      _scanErrorTimer?.cancel();
+      _scanErrorTimer = Timer(const Duration(seconds: 3), () {
+        scanErrorMessage.value = null;
+      });
     } else if (call.method == 'onBarcodeScanned') {
       _updateWaitState(false, 0);
+      scanErrorMessage.value = null;
       final barcode = call.arguments?.toString();
       if (barcode != null && barcode.isNotEmpty) {
         debugPrint('[HardwareScannerService] Received barcode from native Android: $barcode');
@@ -123,10 +144,11 @@ class HardwareScannerService {
   VoidCallback registerListener(BarcodeScanCallback callback) {
     init(); // Ensure handler is active
 
-    // Proactively unfocus any focused text field and hide IME immediately upon screen mount
-    // so the soft keyboard can never steal or compose characters from the first scan
+    // Proactively tear down any active TextInputConnection, unfocus, and hide IME on mount
+    // so the soft keyboard/IME can never intercept early characters on the first scan.
     FocusManager.instance.primaryFocus?.unfocus();
     SystemChannels.textInput.invokeMethod('TextInput.hide');
+    SystemChannels.textInput.invokeMethod('TextInput.clearClient');
 
     // Only clear buffer if it is truly stale (> 3000ms).
     // NEVER wipe an active scan in progress (< 3000ms) when a screen mounts!
