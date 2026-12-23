@@ -1097,7 +1097,7 @@ async def trigger_masters_sync(
     db: Annotated[AsyncSession, Depends(get_db)],
     company_name: Optional[str] = Query(None, description="Override company name"),
 ) -> dict:
-    """Manually pull stock groups (categories), stock items (products), shops (ledgers) & stock qty from Tally."""
+    """Manually pull stock groups (categories), stock items (products), and shops (ledgers) from Tally."""
     worker = TallyBackgroundWorker.get_instance()
     try:
         res = await worker.run_manual_masters_sync(company_name=company_name)
@@ -1112,7 +1112,7 @@ async def trigger_masters_sync(
             pass
         return {
             "status": "SUCCESS",
-            "message": f"Pulled {cats_total} categories, {prods_total} items, {shops_total} shops, and updated stock qty for {res.get('tally_stock_synced', 0)} items from Tally.",
+            "message": f"Pulled {cats_total} categories, {prods_total} items, and {shops_total} shops from Tally.",
             "details": res,
         }
     except RuntimeError as re_err:

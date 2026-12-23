@@ -11,8 +11,7 @@ import {
   AlertCircle,
   Server,
   Power,
-  Wifi,
-  Clock
+  Wifi
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../api/client";
@@ -98,25 +97,6 @@ export const SettingsPage: React.FC = () => {
       setTimeout(() => setSaveToast(null), 4000);
     } catch (err: any) {
       setPullError(err.message || "Failed to toggle Tally reading.");
-    } finally {
-      setTogglingTally(false);
-    }
-  };
-
-  const handleChangeSyncInterval = async (minutes: number) => {
-    if (!tallyStatus || togglingTally) return;
-    setTogglingTally(true);
-    try {
-      const updated = await apiRequest<TallyStatus>("/tally/toggle-reading", {
-        method: "POST",
-        body: JSON.stringify({ sync_interval_minutes: minutes }),
-      });
-      setTallyStatus(updated);
-      const label = minutes >= 60 ? `${minutes / 60} Hour${minutes > 60 ? "s" : ""}` : `${minutes} Minutes`;
-      setSaveToast(`Auto-Sync interval set to ${label}! Background queries will only run once every ${label}.`);
-      setTimeout(() => setSaveToast(null), 4000);
-    } catch (err: any) {
-      setPullError(err.message || "Failed to update sync interval.");
     } finally {
       setTogglingTally(false);
     }
@@ -335,7 +315,7 @@ export const SettingsPage: React.FC = () => {
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed max-w-xl">
                     Master killswitch for all Tally reading operations. When turned <strong>OFF</strong>, all background
-                    polls, live stock balance queries, and sales bill readers are completely halted across all Tally machines.
+                    polls and sales bill readers are completely halted across all Tally machines.
                   </p>
                 </div>
 
@@ -352,52 +332,6 @@ export const SettingsPage: React.FC = () => {
                     <ToggleLeft size={40} className="text-slate-300 hover:text-slate-400" />
                   )}
                 </button>
-              </div>
-
-              {/* Auto-Sync Gap / Interval Selector */}
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <Clock size={16} className="text-indigo-600" />
-                    <span className="font-bold text-xs text-slate-900">
-                      Live Stock Auto-Sync Gap
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                      {(tallyStatus?.sync_interval_minutes || 60) >= 60 
-                        ? `${(tallyStatus?.sync_interval_minutes || 60) / 60} Hour${(tallyStatus?.sync_interval_minutes || 60) > 60 ? "s" : ""} Gap`
-                        : `${tallyStatus?.sync_interval_minutes || 60} Min Gap`}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 leading-relaxed max-w-xl">
-                    New sales bills are fetched <strong>instantly in real time</strong> (~0.1s lightweight check) whenever a bill is generated in Tally.
-                    Heavy stock balance calculations run on this relaxed interval (or via manual pull) to prevent any Tally billing lag.
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {[
-                    { label: "1 Hour", mins: 60 },
-                    { label: "2 Hours", mins: 120 },
-                    { label: "5 Hours", mins: 300 },
-                  ].map((opt) => {
-                    const isSelected = (tallyStatus?.sync_interval_minutes || 60) === opt.mins && tallyStatus?.auto_sync;
-                    return (
-                      <button
-                        key={opt.mins}
-                        type="button"
-                        onClick={() => handleChangeSyncInterval(opt.mins)}
-                        disabled={togglingTally || loadingTallyStatus || !tallyStatus?.auto_sync}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer disabled:opacity-50 ${
-                          isSelected
-                            ? "bg-[#3C3489] text-white shadow-xs"
-                            : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
 
               {/* Sub-section: Instance Specific Toggles */}
@@ -443,7 +377,7 @@ export const SettingsPage: React.FC = () => {
                           {tallyStatus?.tally_1_name || "Tally Machine 1"}
                         </p>
                         <p className="text-[11px] text-slate-500 pt-0.5 leading-snug">
-                          Live billing &amp; real-time warehouse stock sync.
+                          Live sales bills &amp; master data sync.
                         </p>
                       </div>
 
@@ -496,7 +430,7 @@ export const SettingsPage: React.FC = () => {
                           {tallyStatus?.tally_2_name || "Tally Machine 2"}
                         </p>
                         <p className="text-[11px] text-slate-500 pt-0.5 leading-snug">
-                          Live billing &amp; real-time warehouse stock sync.
+                          Live sales bills &amp; master data sync.
                         </p>
                       </div>
 
@@ -752,15 +686,6 @@ export const SettingsPage: React.FC = () => {
                     Stopped
                   </span>
                 )}
-              </div>
-
-              <div className="flex items-center justify-between pt-2">
-                <span className="text-slate-500">Sync Frequency</span>
-                <span className="font-semibold text-slate-800">
-                  {tallyStatus?.auto_sync
-                    ? `${(tallyStatus?.sync_interval_minutes || 60) >= 60 ? (tallyStatus?.sync_interval_minutes || 60) / 60 + ' hr gap' : (tallyStatus?.sync_interval_minutes || 60) + ' min gap'}`
-                    : 'Manual Only'}
-                </span>
               </div>
 
               <div className="flex items-center justify-between pt-2">

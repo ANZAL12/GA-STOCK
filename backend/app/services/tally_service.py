@@ -593,36 +593,6 @@ class TallyXmlBuilder:
 </ENVELOPE>"""
 
     @staticmethod
-    def build_stock_summary_request(company_name: Optional[str] = None) -> str:
-        sv_company = _clean_sv_company(company_name)
-        sv_block = f"""<STATICVARIABLES>
-        {sv_company}
-      </STATICVARIABLES>""" if sv_company else ""
-        return f"""<ENVELOPE>
-  <HEADER>
-    <VERSION>1</VERSION>
-    <TALLYREQUEST>Export</TALLYREQUEST>
-    <TYPE>Collection</TYPE>
-    <ID>StockBalanceCollection</ID>
-  </HEADER>
-  <BODY>
-    <DESC>
-      {sv_block}
-      <TDL>
-        <TDLMESSAGE>
-          <COLLECTION NAME="StockBalanceCollection">
-            <TYPE>StockItem</TYPE>
-            <FETCH>Name, ClosingBalance</FETCH>
-            <FILTER>NonZeroBalFilt</FILTER>
-          </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="NonZeroBalFilt">NOT $$IsEmpty:$ClosingBalance</SYSTEM>
-        </TDLMESSAGE>
-      </TDL>
-    </DESC>
-  </BODY>
-</ENVELOPE>"""
-
-    @staticmethod
     def build_ledgers_request(company_name: Optional[str] = None) -> str:
         sv_company = _clean_sv_company(company_name)
         sv_block = f"""<STATICVARIABLES>
@@ -1017,60 +987,6 @@ class TallyXmlParser:
             })
 
         return items
-
-    @staticmethod
-    def parse_stock_summary(xml_content: str) -> Dict[str, int]:
-        """
-        Parses item-wise Stock Summary from Tally into a dictionary:
-        { "clean item name lower": closing_qty_int }
-        Handles commas in numbers, negative stock floored at 0, and whitespace normalization.
-        """
-        stock_map: Dict[str, int] = {}
-        if not xml_content or not xml_content.strip():
-            return stock_map
-
-        xml_clean = sanitize_tally_xml(xml_content)
-        try:
-            root = ET.fromstring(xml_clean)
-        except Exception as e:
-            logger.warning(f"Failed to parse Stock Summary XML: {e}")
-            return stock_map
-
-        # Fast path: targeted iteration over STOCKITEM elements directly
-        stk_nodes = list(root.iter("STOCKITEM"))
-        for elem in stk_nodes:
-            item_name = elem.attrib.get("NAME") or clean_xml_text(elem.find("NAME"))
-            if item_name and item_name.strip():
-                norm_name = " ".join(item_name.split()).lower()
-                bal_text = clean_xml_text(elem.find("CLOSINGBALANCE"))
-                if bal_text:
-                    val, _ = parse_tally_quantity(bal_text)
-                    stock_map[norm_name] = max(0, int(round(val)))
-                else:
-                    stock_map[norm_name] = 0
-
-        # Also support alternate TDL export formats (e.g. DSPSTKINFO)
-        if not stock_map:
-            current_name = None
-            for elem in root.iter():
-                tag = elem.tag.upper().split("}")[-1]
-                if tag == "DSPACCNAME":
-                    disp = elem.find("DSPDISPNAME")
-                    if disp is not None and disp.text:
-                        current_name = " ".join(disp.text.split()).lower()
-                elif tag == "DSPSTKINFO" and current_name:
-                    cl = elem.find(".//DSPCLQTY")
-                    qty_str = cl.text.strip() if (cl is not None and cl.text) else ""
-                    if qty_str:
-                        clean_qty = qty_str.replace(",", "").strip()
-                        m = re.search(r"([+-]?\d+(?:\.\d+)?)", clean_qty)
-                        qty = max(0, int(round(float(m.group(1))))) if m else 0
-                        stock_map[current_name] = qty
-                    else:
-                        stock_map[current_name] = 0
-                    current_name = None
-
-        return stock_map
 
     @staticmethod
     def parse_ledgers(xml_content: str) -> List[Dict[str, Any]]:
@@ -2221,85 +2137,6 @@ class TallySyncService:
                 return bool(tally_settings.get("enable_tally_1", True))
 
     @classmethod
-    async def sync_stock_quantities_from_tally(
-        cls,
-        db: AsyncSession,
-        company_name: Optional[str] = None,
-    ) -> int:
-        """
-        Lightweight sync that fetches ONLY item stock balances from Tally (~0.1s per host)
-        and updates Product.tally_stock_qty without pulling categories, items, or ledgers.
-        """
-        cfg = await cls.get_or_create_config(db)
-        tally_settings = cls.get_tally_settings()
-        if not tally_settings.get("auto_sync", True) or not cfg.is_enabled or not cfg.auto_sync:
-            return 0
-        if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
-            return 0
-
-        endpoints = cls.get_configured_endpoints(cfg)
-        probes = await cls._get_probe_results(endpoints, force_probe=False, timeout=3.0)
-
-        reachable = [p for p in probes if p[3]]
-        if not reachable:
-            return 0
-
-        merged_stock_map: Dict[str, int] = {}
-        any_company_succeeded = False
-
-        for ep_idx, (ep_host, ep_port, ep_url, _, _, ep_companies) in enumerate(reachable):
-            base_url = TallyHttpClient.get_url(ep_host, ep_port, ep_url)
-            if time.time() < cls._endpoint_cooldown_until.get(base_url, 0.0):
-                continue
-
-            target_companies = cls._resolve_target_companies(ep_companies, company_name)
-            if not target_companies:
-                continue
-
-            for comp in target_companies:
-                if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
-                    continue
-                try:
-                    req_sum = TallyXmlBuilder.build_stock_summary_request(company_name=comp)
-                    resp_sum = await TallyHttpClient.post_xml(ep_host, ep_port, req_sum, ep_url, timeout=15.0)
-                    if resp_sum:
-                        comp_map = TallyXmlParser.parse_stock_summary(resp_sum)
-                        any_company_succeeded = True
-                        for k, q in comp_map.items():
-                            merged_stock_map[k] = merged_stock_map.get(k, 0) + q
-                except Exception as e:
-                    if isinstance(e, PermissionError):
-                        cls._cached_probe_results = None
-                    cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
-                    logger.debug(f"[TallySync] Stock qty poll skipped on {base_url} ({comp}): {e}")
-                    break
-
-        if not any_company_succeeded:
-            return 0
-
-        all_prods = (await db.execute(select(Product))).scalars().all()
-        updated_count = 0
-        for p in all_prods:
-            p_norm = " ".join(p.name.split()).lower()
-            m_norm = " ".join(p.model.split()).lower() if p.model else ""
-            t_qty = merged_stock_map.get(p_norm)
-            if t_qty is None and m_norm:
-                t_qty = merged_stock_map.get(m_norm)
-
-            if t_qty is not None:
-                if p.tally_stock_qty != t_qty:
-                    p.tally_stock_qty = t_qty
-                    updated_count += 1
-            elif p.source == "TALLY" and p.tally_guid and p.tally_stock_qty != 0:
-                p.tally_stock_qty = 0
-                updated_count += 1
-
-        if updated_count > 0:
-            await db.commit()
-
-        return updated_count
-
-    @classmethod
     async def sync_masters_from_tally(
         cls,
         db: AsyncSession,
@@ -2333,7 +2170,6 @@ class TallySyncService:
                 "categories_updated": 0,
                 "products_created": 0,
                 "products_updated": 0,
-                "tally_stock_synced": 0,
                 "shops_created": 0,
                 "shops_updated": 0,
                 "gstins_cross_filled": 0,
@@ -2356,7 +2192,6 @@ class TallySyncService:
             "categories_updated": 0,
             "products_created": 0,
             "products_updated": 0,
-            "tally_stock_synced": 0,
             "shops_created": 0,
             "shops_updated": 0,
             "gstins_cross_filled": 0,
@@ -2364,14 +2199,32 @@ class TallySyncService:
 
         all_synced_product_ids = set()
         any_company_attempted = False
-        for ep_idx, (ep_host, ep_port, ep_url, _, _, ep_companies) in enumerate(reachable):
-            target_companies = cls._resolve_target_companies(ep_companies, company_name)
-            if not target_companies:
+        all_enabled_hosts_succeeded = True
+        total_eps = len(probes)
+
+        for ep_idx, (ep_host, ep_port, ep_url, is_ok, _, ep_companies) in enumerate(probes):
+            if total_eps >= 2:
+                ep_flag_enabled = bool(tally_settings.get("enable_tally_1", True)) if ep_idx == 0 else bool(tally_settings.get("enable_tally_2", True))
+                if not ep_flag_enabled:
+                    continue
+
+            if not is_ok:
+                all_enabled_hosts_succeeded = False
                 continue
 
-            for comp in target_companies:
-                if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
-                    continue
+            target_companies = cls._resolve_target_companies(ep_companies, company_name)
+            if not target_companies:
+                all_enabled_hosts_succeeded = False
+                continue
+
+            enabled_comps = [
+                comp for comp in target_companies
+                if cls.is_instance_enabled(ep_idx, comp, total_eps, tally_settings)
+            ]
+            if not enabled_comps:
+                continue
+
+            for comp in enabled_comps:
                 any_company_attempted = True
                 res = await cls._sync_masters_single(
                     db=db,
@@ -2388,7 +2241,6 @@ class TallySyncService:
                     "categories_updated",
                     "products_created",
                     "products_updated",
-                    "tally_stock_synced",
                     "shops_created",
                     "shops_updated",
                 ):
@@ -2401,7 +2253,7 @@ class TallySyncService:
             )
 
         # Prune dead/historical Tally products not active in 2026 and with no GA STOCK activity
-        if all_synced_product_ids:
+        if all_synced_product_ids and all_enabled_hosts_succeeded:
             try:
                 used_pids = set()
                 for model_cls in (SerialNumber, InwardBatch, OutwardBatch, OutwardLine, Return, TallyVoucherItem):
@@ -2637,32 +2489,6 @@ class TallySyncService:
         except Exception as e:
             logger.error(f"[TallySync] Stock Items fetch failed: {e}", exc_info=True)
 
-        # 2b. Fetch & Sync Stock Summary (Tally Stock Quantities per Model)
-        tally_stock_synced = 0
-        try:
-            req_sum = TallyXmlBuilder.build_stock_summary_request(company_name=active_company)
-            resp_sum = await TallyHttpClient.post_xml(sync_host, sync_port, req_sum, sync_url, timeout=20.0)
-            if resp_sum:
-                stock_summary_map = TallyXmlParser.parse_stock_summary(resp_sum)
-                if stock_summary_map:
-                    all_prods = (await db.execute(select(Product))).scalars().all()
-                    for p in all_prods:
-                        p_norm = " ".join(p.name.split()).lower()
-                        m_norm = " ".join(p.model.split()).lower() if p.model else ""
-                        t_qty = stock_summary_map.get(p_norm)
-                        if t_qty is None and m_norm:
-                            t_qty = stock_summary_map.get(m_norm)
-
-                        if t_qty is not None:
-                            p.tally_stock_qty = t_qty
-                            tally_stock_synced += 1
-                        elif p.source == "TALLY" and p.tally_guid:
-                            p.tally_stock_qty = 0
-                            tally_stock_synced += 1
-                    await db.commit()
-        except Exception as e:
-            logger.error(f"[TallySync] Stock Summary fetch failed: {e}", exc_info=True)
-
         # 3. Fetch & Sync Ledgers (Shops / Sundry Debtors)
         shops_created = 0
         shops_updated = 0
@@ -2753,7 +2579,6 @@ class TallySyncService:
             "categories_updated": categories_updated,
             "products_created": products_created,
             "products_updated": products_updated,
-            "tally_stock_synced": tally_stock_synced,
             "shops_created": shops_created,
             "shops_updated": shops_updated,
             "gstins_cross_filled": inherited_gstins,
@@ -2858,7 +2683,6 @@ class TallySyncService:
                 "categories_updated": 0,
                 "products_created": 0,
                 "products_updated": 0,
-                "tally_stock_synced": 0,
                 "shops_created": 0,
                 "shops_updated": 0,
                 "gstins_cross_filled": 0,
@@ -3296,7 +3120,6 @@ class TallyBackgroundWorker:
 
     def __init__(self):
         self._is_syncing = False
-        self._last_stock_sync_at: float = 0.0
 
     @classmethod
     def get_instance(cls) -> "TallyBackgroundWorker":
@@ -3324,7 +3147,7 @@ class TallyBackgroundWorker:
     async def _worker_loop(self):
         # Wait 5 seconds after server startup so FastAPI/DB initialization settles before first Tally poll
         await asyncio.sleep(5)
-        logger.info("[TallyWorker] Polling Tally hosts (bills immediately via lightweight AlterID; stock quantities on relaxed interval)...")
+        logger.info("[TallyWorker] Polling Tally hosts (bills via lightweight AlterID)...")
         bill_poll_sec = max(getattr(settings, "tally_sync_interval_seconds", 8) or 8, 5)
         while self._is_running:
             sleep_time = bill_poll_sec
@@ -3332,8 +3155,6 @@ class TallyBackgroundWorker:
                 async with AsyncSessionLocal() as session:
                     cfg = await TallySyncService.get_or_create_config(session)
                     tally_settings = TallySyncService.get_tally_settings()
-                    configured_minutes = int(tally_settings.get("sync_interval_minutes") or cfg.sync_interval_minutes or 60)
-                    stock_interval_sec = max(configured_minutes * 60, 60)
 
                     master_enabled = tally_settings.get("auto_sync", True) and cfg.is_enabled and cfg.auto_sync
                     any_instance_enabled = tally_settings.get("enable_tally_1", True) or tally_settings.get("enable_tally_2", True)
@@ -3351,22 +3172,12 @@ class TallyBackgroundWorker:
                             async with self._lock:
                                 self._is_syncing = True
                                 try:
-                                    # 1. Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
+                                    # Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
                                     await TallySyncService.perform_sync(
                                         session,
                                         source="DIRECT_HTTP",
                                         record_empty_history=False,
                                     )
-
-                                    # 2. Live stock quantities calculation is relaxed to the configured interval (e.g. 1 hour / 5 hours)
-                                    # or triggered manually, avoiding any continuous ClosingBalance strain on Tally Prime.
-                                    now_ts = time.time()
-                                    if (now_ts - self._last_stock_sync_at) >= stock_interval_sec:
-                                        try:
-                                            await TallySyncService.sync_stock_quantities_from_tally(session)
-                                            self._last_stock_sync_at = time.time()
-                                        except Exception as se:
-                                            logger.debug(f"[TallyWorker] Periodic stock qty sync tick: {se}")
                                 except Exception as e:
                                     logger.debug(f"[TallyWorker] Background sync tick: {e}")
                                 finally:
@@ -3390,7 +3201,7 @@ class TallyBackgroundWorker:
         self,
         company_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Manually pulls Stock Groups (Categories), Stock Items (Products), Shops (Ledgers) & Stock Qty."""
+        """Manually pulls Stock Groups (Categories), Stock Items (Products), and Shops (Ledgers)."""
         if self._lock.locked():
             raise RuntimeError("A Tally synchronization job is already running. Please wait for it to complete.")
 
@@ -3401,12 +3212,10 @@ class TallyBackgroundWorker:
                 TallySyncService._cached_probe_results = None
                 TallySyncService._startup_today_reconciled_keys.clear()
                 async with AsyncSessionLocal() as session:
-                    res = await TallySyncService.sync_masters_from_tally(
+                    return await TallySyncService.sync_masters_from_tally(
                         session,
                         company_name=company_name,
                     )
-                    self._last_stock_sync_at = time.time()
-                    return res
             finally:
                 self._is_syncing = False
 

@@ -664,8 +664,6 @@ async def merge_products(
     target.opening_stock_qty = max(0, int(target.opening_stock_qty or 0) + int(source.opening_stock_qty or 0))
     target.current_stock_qty = max(0, int(target.current_stock_qty or 0) + int(source.current_stock_qty or 0))
     target.has_had_inward = bool(target.has_had_inward or source.has_had_inward)
-    if target.tally_stock_qty is None and source.tally_stock_qty is not None:
-        target.tally_stock_qty = source.tally_stock_qty
     if not target.tally_guid and source.tally_guid:
         target.tally_guid = source.tally_guid
     if not target.tally_part_number and source.tally_part_number:

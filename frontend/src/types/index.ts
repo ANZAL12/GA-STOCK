@@ -63,7 +63,6 @@ export interface Product {
   stock_status_label: string;
   tally_guid?: string | null;
   tally_part_number?: string | null;
-  tally_stock_qty?: number | null;
   source?: string;
   created_at: string;
   updated_at: string;

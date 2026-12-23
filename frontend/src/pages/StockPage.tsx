@@ -1287,24 +1287,6 @@ export const StockPage: React.FC = () => {
 
                 <div className="h-6 w-px bg-slate-200" />
 
-                <div>
-                  <span className="text-[10px] font-semibold text-amber-600 uppercase tracking-wider block flex items-center gap-1" title="Stock parsed from Tally">
-                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-500" />
-                    Tally Stock
-                  </span>
-                  <span className="text-base font-bold text-amber-700">
-                    {p.tally_stock_qty !== undefined && p.tally_stock_qty !== null ? (
-                      <>
-                        {Math.max(0, p.tally_stock_qty)} <span className="text-[10px] font-normal text-amber-600/80">{p.unit}s</span>
-                      </>
-                    ) : (
-                      <span className="text-xs font-normal text-slate-400" title="Not available in Tally">—</span>
-                    )}
-                  </span>
-                </div>
-
-                <div className="h-6 w-px bg-slate-200" />
-
                 <div title="Total dispatched units (both matched and recorded-only; halved for dual-serial AC)">
                   <span className="text-[10px] font-semibold text-emerald-600 uppercase tracking-wider block flex items-center gap-1">
                     <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -2043,7 +2025,7 @@ export const StockPage: React.FC = () => {
                                     )}
                                   </div>
                                   <div className="text-[10px] text-slate-500 mt-0.5">
-                                    Physical: {Math.max(0, cand.current_stock_qty)} • Tally: {cand.tally_stock_qty ?? "—"} • Dispatched: {cand.dispatched_qty ?? 0}
+                                    Physical: {Math.max(0, cand.current_stock_qty)} • Dispatched: {cand.dispatched_qty ?? 0}
                                   </div>
                                 </div>
                                 {selected && (
@@ -2119,11 +2101,6 @@ export const StockPage: React.FC = () => {
                   <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 border border-emerald-400/40">
                     Dispatched: {Math.max(0, selectedProductForSerials.dispatched_qty ?? 0)} {selectedProductForSerials.unit}s
                   </span>
-                  {selectedProductForSerials.tally_stock_qty !== undefined && selectedProductForSerials.tally_stock_qty !== null && (
-                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">
-                      Tally Stock: {Math.max(0, selectedProductForSerials.tally_stock_qty)} {selectedProductForSerials.unit}s
-                    </span>
-                  )}
                 </div>
                 <h2 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
                   <Barcode size={20} className="text-indigo-400" />
@@ -2481,11 +2458,6 @@ export const StockPage: React.FC = () => {
                   <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-white/10 text-white">
                     Physical Stock: {importProduct.current_stock_qty} {importProduct.unit}s
                   </span>
-                  {importProduct.tally_stock_qty !== undefined && importProduct.tally_stock_qty !== null && (
-                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">
-                      Tally Stock: {Math.max(0, importProduct.tally_stock_qty)} {importProduct.unit}s
-                    </span>
-                  )}
                 </div>
                 <h2 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
                   <UploadCloud size={20} className="text-indigo-400" />
