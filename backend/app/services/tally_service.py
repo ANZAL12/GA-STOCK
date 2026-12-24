@@ -537,11 +537,21 @@ class TallyXmlBuilder:
         )
 
     @staticmethod
-    def build_stock_items_request(company_name: Optional[str] = None) -> str:
+    def build_stock_items_request(
+        company_name: Optional[str] = None,
+        alter_id: Optional[int] = None,
+    ) -> str:
         sv_company = _clean_sv_company(company_name)
         sv_block = f"""<STATICVARIABLES>
         {sv_company}
       </STATICVARIABLES>""" if sv_company else ""
+        is_init = ' ISINITIALIZE="Yes"' if alter_id is not None else ""
+        filter_tag = "\n            <FILTER>AlterFilt</FILTER>" if alter_id is not None else ""
+        formula_tag = (
+            f'\n          <SYSTEM TYPE="Formulae" NAME="AlterFilt">$AlterID &gt; {alter_id}</SYSTEM>'
+            if alter_id is not None
+            else ""
+        )
         return f"""<ENVELOPE>
   <HEADER>
     <VERSION>1</VERSION>
@@ -554,9 +564,36 @@ class TallyXmlBuilder:
       {sv_block}
       <TDL>
         <TDLMESSAGE>
-          <COLLECTION NAME="StockItemsCollection">
+          <COLLECTION NAME="StockItemsCollection"{is_init}>
             <TYPE>StockItem</TYPE>
-            <FETCH>Name, Parent, Guid, PartNo, MailingName, BaseUnits, Description</FETCH>
+            <FETCH>Name, Parent, Guid, PartNo, MailingName, BaseUnits, Description, AlterId</FETCH>{filter_tag}
+          </COLLECTION>{formula_tag}
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+    @staticmethod
+    def build_max_stock_item_alter_id_request(company_name: Optional[str] = None) -> str:
+        """Lightweight TDL request fetching only StockItem ALTERID values to seed incremental baseline."""
+        sv_company = _clean_sv_company(company_name)
+        sv_block = f"<STATICVARIABLES>\n        {sv_company}\n      </STATICVARIABLES>" if sv_company else ""
+        return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>StockItemMaxAlterCollection</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      {sv_block}
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="StockItemMaxAlterCollection" ISINITIALIZE="Yes">
+            <TYPE>StockItem</TYPE>
+            <FETCH>ALTERID</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -1425,6 +1462,10 @@ class TallySyncService:
     _RE_AC_START = re.compile(r"^AC[\s\-_/(\[]", re.IGNORECASE)
     _RE_AC_END = re.compile(r"[\s\-_/(\]]AC$", re.IGNORECASE)
     _RE_AC_WORD = re.compile(r"\bAC\b", re.IGNORECASE)
+    _RE_AC_ANY_COMBO = re.compile(
+        r"(?:\bAC\b|\bAC(?=\d|[\(\[/\-_]|\*)|(?<=\d)AC\b|(?<=\d[TK])AC\b|(?<=\*)AC\b)",
+        re.IGNORECASE,
+    )
     _RE_GENERAL_PREFIX = re.compile(r"^(ASGA|ASGG|AOGA|AOGG|AUG|AOG|ASG)", re.IGNORECASE)
     _RE_FM_SERIES = re.compile(r"^FM\s*(12|13|15|18)", re.IGNORECASE)
     _RE_SAC_WORD = re.compile(r"\bSAC\b", re.IGNORECASE)
@@ -1497,6 +1538,59 @@ class TallySyncService:
 
         return False
 
+    _NON_DUAL_MASTER_ITEM_EXCLUSIONS = (
+        "COOLER", "AIR COOLER", "WATER COOLER", "DESERT COOLER",
+        "CHILLER", "FREEZER", "DEEP FREEZER", "CHEST FREEZER", "VISI COOLER", "SHOWCASE",
+        "REFRIGERATOR", "REF ", "REF/", "FRIDGE",
+        "WASHING", "WM ", "W/M", "DRYER",
+        "TV", "SMART TV", "LED", "OLED", "QLED", "MONITOR",
+        "FAN", "GEYSER", "HEATER", "DISPENSER", "PURIFIER", "MICROWAVE", "OVEN",
+        "STAND", "TROLLEY", "PIPE", "TUBE", "BLENDER", "CUTTER", "GEAR", "JAR",
+        "STABILIZER", "REMOTE", "BRACKET", "DRAIN", "COVER", "ACCESSORY", "COPPER TUBE",
+        "ZAROOKY", "BOARD", "MOTOR", "PCB", "VALVE", "CONNECTOR", "KIT", "PANEL",
+        "GROMMET", "SAMPLE", "DUMMY", "CROWNER", "VIDEOPLAYER", "STDS", "COMP",
+        "VACUUM", "VACUM", "COOKWARE", "HOOD", "SMOKE",
+        "IDU", "ODU", "INDOOR", "OUTDOOR",
+    )
+    _NON_DUAL_MASTER_CAT_EXCLUSIONS = (
+        "STAND", "STABILIZER", "REMOTE", "BRACKET", "PIPE", "DRAIN", "COVER",
+        "ACCESSORY", "TROLLEY", "BLENDER", "PARTS", "LED", "TV", "APPLIANCE",
+        "CAC", "VRF", "MRV", "C-M", "H-M", "COO", "GIFT", "VACCUM", "VACUUM", "REF",
+    )
+
+    @staticmethod
+    def is_dual_serial_ac_model(item_name: str, model_code: str = "", cat_name: str = "") -> bool:
+        """
+        Detects AC / AIR CONDITION combinations on an item or model number when syncing
+        masters from Tally, while preserving exclusions for parts, accessories, non-AC
+        appliances, and commercial single-unit CAC/VRF IDU/ODU categories.
+        """
+        cat_u = (cat_name or "").strip().upper()
+        if any(ex in cat_u for ex in TallySyncService._NON_DUAL_MASTER_CAT_EXCLUSIONS):
+            return False
+
+        for val in (item_name, model_code):
+            u = (val or "").strip().upper()
+            if not u:
+                continue
+            if any(ex in u for ex in TallySyncService._NON_DUAL_MASTER_ITEM_EXCLUSIONS):
+                continue
+            if any(f in u for f in ("FORMENTY", "FOREMENTY", "FMTY", "FORMNTY")):
+                is_ac_at_edge = bool(
+                    TallySyncService._RE_AC_START.search(u)
+                    or TallySyncService._RE_AC_END.search(u)
+                    or u.startswith("AC")
+                    or u.endswith(" AC")
+                    or u.endswith("-AC")
+                )
+                if not is_ac_at_edge:
+                    continue
+            if any(t in u for t in ("AIR CONDITION", "AIR-CONDITION", "AIRCONDITION")):
+                return True
+            if TallySyncService._RE_AC_ANY_COMBO.search(u):
+                return True
+        return False
+
     @staticmethod
     @functools.lru_cache(maxsize=2048)
     def is_dual_serial_model(item_name: str, cat_name: str = "") -> bool:
@@ -1557,7 +1651,7 @@ class TallySyncService:
             return True
         if any(k in name_u for k in ("INV AC", "INVERTER AC", "SPLIT AC", "SPLIT", "CASSETTE", "INDOOR", "OUTDOOR", "OUT DOOR", "IN DOOR", "IDU", "ODU")):
             return True
-        if TallySyncService._RE_AC_WORD.search(name_u) and any(t in name_u for t in ("TON", "TN", "INV", "STAR", "3*", "5*", "1.5", "1.0", "2.0")):
+        if TallySyncService._RE_AC_ANY_COMBO.search(name_u):
             return True
 
         return False
@@ -2137,6 +2231,369 @@ class TallySyncService:
                 return bool(tally_settings.get("enable_tally_1", True))
 
     @classmethod
+    async def _upsert_parsed_stock_items(
+        cls,
+        db: AsyncSession,
+        stock_items: List[Dict[str, Any]],
+        all_cats: List[Category],
+        active_default_cat: Category,
+        *,
+        is_tally_2: bool,
+        update_existing: bool,
+        auto_create_missing_groups: bool,
+    ) -> Tuple[int, int, set[uuid.UUID], List[Tuple[Product, Category]], List[Category]]:
+        """
+        Shared stock-item upsert used by both manual Pull Masters and incremental AlterID sync.
+        Respects category-based dual rules, AC / AIR CONDITION model promotion, and manual overrides.
+        """
+        cat_map = {c.name.strip().lower(): c for c in all_cats if c.name}
+        cat_by_id = {c.id: c for c in all_cats}
+        created_cats: List[Category] = []
+        created_prods: List[Tuple[Product, Category]] = []
+        synced_product_ids: set[uuid.UUID] = set()
+        products_created = 0
+        products_updated = 0
+
+        async def _get_or_create_dual_counterpart(base_cat: Category) -> Category:
+            if base_cat.has_dual_serial:
+                return base_cat
+            base_name = base_cat.name.strip()
+            dual_name = "General" if base_name.lower() == "general appliances" else f"{base_name[:90]} (Dual)"
+            existing_dual = cat_map.get(dual_name.lower())
+            if existing_dual and existing_dual.has_dual_serial:
+                if not existing_dual.is_active:
+                    existing_dual.is_active = True
+                return existing_dual
+            alt_dual = Category(
+                name=dual_name[:100],
+                has_dual_serial=True,
+                is_active=True,
+                source="SYSTEM",
+            )
+            db.add(alt_dual)
+            await db.flush()
+            cat_map[alt_dual.name.strip().lower()] = alt_dual
+            cat_by_id[alt_dual.id] = alt_dual
+            all_cats.append(alt_dual)
+            created_cats.append(alt_dual)
+            return alt_dual
+
+        all_existing_prods = list((await db.execute(select(Product))).scalars().all())
+        prod_by_guid: Dict[str, Product] = {p.tally_guid: p for p in all_existing_prods if p.tally_guid}
+        prod_by_name: Dict[str, Product] = {p.name.strip().lower(): p for p in all_existing_prods if p.name}
+        prod_by_model: Dict[str, Product] = {p.model.strip().lower(): p for p in all_existing_prods if p.model}
+
+        prods_with_serials: set[uuid.UUID] = set()
+        if update_existing:
+            serials_res = await db.execute(select(distinct(SerialNumber.product_id)))
+            prods_with_serials = set(serials_res.scalars().all())
+
+        for si in stock_items:
+            item_name = si["name"].strip()
+            parent_group = si.get("parent_group")
+            matched_cat = None
+            if parent_group:
+                pg_raw = parent_group.strip()
+                pg_clean = pg_raw.lower()
+                if is_tally_2:
+                    matched_cat = cat_map.get(f"{pg_clean} (tally 2)")
+                if not matched_cat:
+                    matched_cat = cat_map.get(pg_clean)
+                if not matched_cat and auto_create_missing_groups:
+                    target_grp_name = (
+                        f"{pg_raw} (Tally 2)"
+                        if is_tally_2 and pg_clean in ("ac", "general", "refrigerator")
+                        else pg_raw
+                    )
+                    matched_cat = cat_map.get(target_grp_name.lower())
+                    if not matched_cat:
+                        matched_cat = Category(
+                            name=target_grp_name[:100],
+                            has_dual_serial=cls.is_dual_serial_category(target_grp_name),
+                            is_active=True,
+                            source="TALLY",
+                        )
+                        db.add(matched_cat)
+                        await db.flush()
+                        cat_map[matched_cat.name.strip().lower()] = matched_cat
+                        cat_by_id[matched_cat.id] = matched_cat
+                        all_cats.append(matched_cat)
+                        created_cats.append(matched_cat)
+            if not matched_cat:
+                matched_cat = active_default_cat
+
+            brand, model_code = extract_clean_brand_and_model(item_name, parent_group)
+            if si.get("part_number"):
+                model_code = si["part_number"].strip()
+
+            if matched_cat and not matched_cat.has_dual_serial:
+                if cls.is_dual_serial_ac_model(item_name, model_code, matched_cat.name):
+                    matched_cat = await _get_or_create_dual_counterpart(matched_cat)
+
+            cat_name_lower = matched_cat.name.lower() if matched_cat else ""
+            is_stand = "stand" in cat_name_lower or "stand" in item_name.lower()
+            serial_req = not is_stand
+
+            item_norm = item_name.lower()
+            model_norm = model_code.lower() if model_code else ""
+            guid = si.get("guid")
+
+            existing_p = None
+            if guid and guid in prod_by_guid:
+                existing_p = prod_by_guid[guid]
+            elif item_norm in prod_by_name:
+                existing_p = prod_by_name[item_norm]
+            elif model_norm and model_norm in prod_by_model:
+                existing_p = prod_by_model[model_norm]
+
+            if existing_p:
+                if update_existing:
+                    existing_p.name = item_name
+                    existing_p.brand = brand
+                    existing_p.model = model_code
+                    if existing_p.id not in prods_with_serials:
+                        curr_cat = cat_by_id.get(existing_p.category_id)
+                        is_manual_override = bool(
+                            curr_cat
+                            and curr_cat.source == "SYSTEM"
+                            and (
+                                curr_cat.name.endswith(" (Dual)")
+                                or curr_cat.name.endswith(" (Single)")
+                                or curr_cat.name in ("General", "General Appliances")
+                            )
+                        )
+                        if not is_manual_override:
+                            existing_p.category_id = matched_cat.id
+                    if guid:
+                        existing_p.tally_guid = guid
+                        prod_by_guid[guid] = existing_p
+                    if si.get("part_number"):
+                        existing_p.tally_part_number = si["part_number"]
+                    existing_p.serial_number_required = serial_req
+                    existing_p.source = "TALLY"
+                    prod_by_name[item_norm] = existing_p
+                    if model_norm:
+                        prod_by_model[model_norm] = existing_p
+                    products_updated += 1
+                else:
+                    # Background incremental sync preserves existing model edits; only backfill missing Tally IDs
+                    if guid and not existing_p.tally_guid:
+                        existing_p.tally_guid = guid
+                        prod_by_guid[guid] = existing_p
+                    if si.get("part_number") and not existing_p.tally_part_number:
+                        existing_p.tally_part_number = si["part_number"]
+                synced_product_ids.add(existing_p.id)
+            else:
+                new_p = Product(
+                    name=item_name,
+                    brand=brand,
+                    model=model_code,
+                    category_id=matched_cat.id,
+                    unit=si.get("unit") or "piece",
+                    serial_number_required=serial_req,
+                    description=si.get("description"),
+                    opening_stock_qty=0,
+                    current_stock_qty=0,
+                    has_had_inward=False,
+                    is_active=True,
+                    tally_guid=guid,
+                    tally_part_number=si.get("part_number"),
+                    source="TALLY",
+                )
+                db.add(new_p)
+                await db.flush()
+                synced_product_ids.add(new_p.id)
+                created_prods.append((new_p, matched_cat))
+                if guid:
+                    prod_by_guid[guid] = new_p
+                prod_by_name[item_norm] = new_p
+                if model_norm:
+                    prod_by_model[model_norm] = new_p
+                products_created += 1
+
+        return products_created, products_updated, synced_product_ids, created_prods, created_cats
+
+    @classmethod
+    async def sync_new_stock_items_incremental(
+        cls,
+        db: AsyncSession,
+        company_name: Optional[str] = None,
+    ) -> int:
+        """
+        Ultra-lightweight incremental StockItem poll using $AlterID > last_item_alter_id.
+        Returns 0 immediately on idle ticks (~0.2s HTTP check, 0 DB queries); automatically creates
+        newly added Tally models (e.g. entered on a Purchase bill) at 0 physical stock so staff
+        can scan Inward serials immediately without lagging Tally.
+        """
+        cfg = await cls.get_or_create_config(db)
+        tally_settings = cls.get_tally_settings()
+        if not tally_settings.get("auto_sync", True) or not cfg.is_enabled or not cfg.auto_sync:
+            return 0
+        if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
+            return 0
+
+        endpoints = cls.get_configured_endpoints(cfg)
+        probes = await cls._get_probe_results(endpoints, force_probe=False, timeout=3.0)
+        reachable = [p for p in probes if p[3]]
+        if not reachable:
+            return 0
+
+        cls._load_alter_cache()
+        alter_cache_dirty = False
+        pending_deltas: List[Tuple[str, List[Dict[str, Any]]]] = []
+        total_eps = len(probes)
+
+        for ep_idx, (ep_host, ep_port, ep_url, is_ok, _, ep_companies) in enumerate(probes):
+            if total_eps >= 2:
+                ep_flag_enabled = (
+                    bool(tally_settings.get("enable_tally_1", True))
+                    if ep_idx == 0
+                    else bool(tally_settings.get("enable_tally_2", True))
+                )
+                if not ep_flag_enabled:
+                    continue
+            if not is_ok:
+                continue
+
+            base_url = TallyHttpClient.get_url(ep_host, ep_port, ep_url)
+            if time.time() < cls._endpoint_cooldown_until.get(base_url, 0.0):
+                continue
+
+            target_companies = cls._resolve_target_companies(ep_companies, company_name)
+            if not target_companies:
+                continue
+
+            for comp in target_companies:
+                if not cls.is_instance_enabled(ep_idx, comp, total_eps, tally_settings):
+                    continue
+
+                item_alter_key = f"stockitem|{base_url}|{comp or ''}"
+                item_alter_id = cls._endpoint_alter_ids.get(item_alter_key)
+
+                try:
+                    if item_alter_id is None:
+                        seed_req = TallyXmlBuilder.build_max_stock_item_alter_id_request(company_name=comp)
+                        seed_resp = await TallyHttpClient.post_xml(ep_host, ep_port, seed_req, ep_url, timeout=15.0)
+                        if seed_resp:
+                            seed_root = ET.fromstring(sanitize_tally_xml(seed_resp))
+                            alters = [
+                                int(el.text.strip())
+                                for el in seed_root.iter("ALTERID")
+                                if el.text and el.text.strip().isdigit()
+                            ]
+                            cls._endpoint_alter_ids[item_alter_key] = max(alters) if alters else 0
+                            alter_cache_dirty = True
+                        continue
+
+                    req_si = TallyXmlBuilder.build_stock_items_request(company_name=comp, alter_id=item_alter_id)
+                    resp_si = await TallyHttpClient.post_xml(ep_host, ep_port, req_si, ep_url, timeout=15.0)
+                    if not resp_si:
+                        continue
+
+                    parsed_items = TallyXmlParser.parse_stock_items(resp_si)
+                    delta = [
+                        it for it in parsed_items
+                        if it.get("alter_id") is None or it["alter_id"] > item_alter_id
+                    ]
+                    max_seen = max(
+                        (it["alter_id"] for it in parsed_items if it.get("alter_id") is not None),
+                        default=item_alter_id,
+                    )
+                    if max_seen > item_alter_id:
+                        cls._endpoint_alter_ids[item_alter_key] = max_seen
+                        alter_cache_dirty = True
+
+                    if delta:
+                        pending_deltas.append((comp, delta))
+                except Exception as e:
+                    if isinstance(e, PermissionError):
+                        cls._cached_probe_results = None
+                    cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
+                    logger.debug(f"[TallySync] Incremental StockItem poll skipped on {base_url} ({comp}): {e}")
+                    break
+
+        total_created = 0
+        all_created_prods: List[Tuple[Product, Category]] = []
+        all_created_cats: List[Category] = []
+
+        if pending_deltas:
+            all_cats = list((await db.execute(select(Category))).scalars().all())
+            cat_map_tmp = {c.name.strip().lower(): c for c in all_cats if c.name}
+            default_cat = cat_map_tmp.get("general")
+            if not default_cat:
+                default_cat = Category(name="General", has_dual_serial=True, is_active=True, source="TALLY")
+                db.add(default_cat)
+                await db.flush()
+                all_cats.append(default_cat)
+                all_created_cats.append(default_cat)
+
+            for comp, delta in pending_deltas:
+                is_t2 = bool(comp and ("2025-26" in comp or "tally 2" in comp.lower()))
+                c_map = {c.name.strip().lower(): c for c in all_cats if c.name}
+                active_def = c_map.get("general (tally 2)") if (is_t2 and "general (tally 2)" in c_map) else default_cat
+                p_created, _, _, c_prods, c_cats = await cls._upsert_parsed_stock_items(
+                    db=db,
+                    stock_items=delta,
+                    all_cats=all_cats,
+                    active_default_cat=active_def,
+                    is_tally_2=is_t2,
+                    update_existing=False,
+                    auto_create_missing_groups=True,
+                )
+                total_created += p_created
+                all_created_prods.extend(c_prods)
+                all_created_cats.extend(c_cats)
+
+            await db.commit()
+
+            for new_cat in all_created_cats:
+                try:
+                    await ws_manager.broadcast("category_created", {
+                        "id": str(new_cat.id),
+                        "name": new_cat.name,
+                        "has_dual_serial": new_cat.has_dual_serial,
+                        "is_active": new_cat.is_active,
+                        "source": new_cat.source,
+                        "product_count": 0,
+                    })
+                except Exception:
+                    pass
+
+            for new_p, p_cat in all_created_prods:
+                try:
+                    await ws_manager.broadcast("product_created", {
+                        "id": str(new_p.id),
+                        "name": new_p.name,
+                        "brand": new_p.brand,
+                        "model": new_p.model,
+                        "category_id": str(p_cat.id),
+                        "category_name": p_cat.name,
+                        "has_dual_serial": bool(p_cat.has_dual_serial),
+                        "current_stock_qty": new_p.current_stock_qty,
+                        "opening_stock_qty": new_p.opening_stock_qty,
+                        "unit": new_p.unit,
+                        "is_active": new_p.is_active,
+                        "source": new_p.source,
+                    })
+                except Exception:
+                    pass
+
+            if total_created > 0:
+                try:
+                    await ws_manager.broadcast("stock_updated", {"new_models": total_created})
+                except Exception:
+                    pass
+                logger.info(
+                    f"[TallySync] Auto-added {total_created} new model(s) from Tally: "
+                    f"{', '.join(p.name for p, _ in all_created_prods[:5])}"
+                )
+
+        if alter_cache_dirty:
+            cls._save_alter_cache()
+
+        return total_created
+
+    @classmethod
     async def sync_masters_from_tally(
         cls,
         db: AsyncSession,
@@ -2380,10 +2837,10 @@ class TallySyncService:
         except Exception as e:
             logger.error(f"[TallySync] Stock Groups fetch failed: {e}", exc_info=True)
 
-        # Refresh map of categories
+        # Refresh map of categories & ensure General default exists
         cat_map = {c.name.strip().lower(): c for c in all_cats}
+        cat_by_id = {c.id: c for c in all_cats}
 
-        # Select appropriate default category for this company
         if is_tally_2 and "general (tally 2)" in cat_map:
             active_default_cat = cat_map["general (tally 2)"]
         else:
@@ -2395,95 +2852,29 @@ class TallySyncService:
             resp_si = await TallyHttpClient.post_xml(sync_host, sync_port, req_si, sync_url, timeout=45.0)
             if resp_si:
                 stock_items = TallyXmlParser.parse_stock_items(resp_si)
-                # Bulk pre-fetch existing products and serials to avoid thousands of slow DB roundtrips
-                all_existing_prods_res = await db.execute(select(Product))
-                all_existing_prods = list(all_existing_prods_res.scalars().all())
-                prod_by_guid: Dict[str, Product] = {p.tally_guid: p for p in all_existing_prods if p.tally_guid}
-                prod_by_name: Dict[str, Product] = {p.name.strip().lower(): p for p in all_existing_prods if p.name}
-                prod_by_model: Dict[str, Product] = {p.model.strip().lower(): p for p in all_existing_prods if p.model}
+                p_created, p_updated, synced_ids, _, _ = await cls._upsert_parsed_stock_items(
+                    db=db,
+                    stock_items=stock_items,
+                    all_cats=all_cats,
+                    active_default_cat=active_default_cat,
+                    is_tally_2=is_tally_2,
+                    update_existing=True,
+                    auto_create_missing_groups=False,
+                )
+                products_created += p_created
+                products_updated += p_updated
+                synced_product_ids.update(synced_ids)
 
-                # Pre-fetch product IDs that currently have serial numbers
-                serials_res = await db.execute(select(distinct(SerialNumber.product_id)))
-                prods_with_serials = set(serials_res.scalars().all())
-
-                for si in stock_items:
-                    item_name = si["name"].strip()
-                    parent_group = si.get("parent_group")
-                    matched_cat = None
-                    if parent_group:
-                        pg_clean = parent_group.strip().lower()
-                        if is_tally_2:
-                            # Try Tally 2 specific category first (e.g. 'ac (tally 2)', 'general (tally 2)', 'refrigerator (tally 2)')
-                            matched_cat = cat_map.get(f"{pg_clean} (tally 2)")
-                        if not matched_cat:
-                            matched_cat = cat_map.get(pg_clean)
-                    if not matched_cat:
-                        matched_cat = active_default_cat
-
-                    brand, model_code = extract_clean_brand_and_model(item_name, parent_group)
-                    if si.get("part_number"):
-                        model_code = si["part_number"].strip()
-
-                    # Stand items / categories do not require serial numbers
-                    cat_name_lower = matched_cat.name.lower() if matched_cat else ""
-                    is_stand = "stand" in cat_name_lower or "stand" in item_name.lower()
-                    serial_req = not is_stand
-
-                    item_norm = item_name.lower()
-                    model_norm = model_code.lower() if model_code else ""
-                    guid = si.get("guid")
-
-                    existing_p = None
-                    if guid and guid in prod_by_guid:
-                        existing_p = prod_by_guid[guid]
-                    elif item_norm in prod_by_name:
-                        existing_p = prod_by_name[item_norm]
-                    elif model_norm and model_norm in prod_by_model:
-                        existing_p = prod_by_model[model_norm]
-
-                    if existing_p:
-                        existing_p.name = item_name
-                        existing_p.brand = brand
-                        existing_p.model = model_code
-                        # Never reassign category if existing product already has serial numbers
-                        if existing_p.id not in prods_with_serials:
-                            existing_p.category_id = matched_cat.id
-
-                        if guid:
-                            existing_p.tally_guid = guid
-                            prod_by_guid[guid] = existing_p
-                        if si.get("part_number"):
-                            existing_p.tally_part_number = si["part_number"]
-                        existing_p.serial_number_required = serial_req
-                        existing_p.source = "TALLY"
-                        prod_by_name[item_norm] = existing_p
-                        if model_norm:
-                            prod_by_model[model_norm] = existing_p
-                        products_updated += 1
-                        synced_product_ids.add(existing_p.id)
-                    else:
-                        new_p = Product(
-                            name=item_name,
-                            brand=brand,
-                            model=model_code,
-                            category_id=matched_cat.id,
-                            unit=si.get("unit") or "piece",
-                            serial_number_required=serial_req,
-                            description=si.get("description"),
-                            is_active=True,
-                            tally_guid=guid,
-                            tally_part_number=si.get("part_number"),
-                            source="TALLY",
-                        )
-                        db.add(new_p)
-                        await db.flush()
-                        synced_product_ids.add(new_p.id)
-                        if guid:
-                            prod_by_guid[guid] = new_p
-                        prod_by_name[item_norm] = new_p
-                        if model_norm:
-                            prod_by_model[model_norm] = new_p
-                        products_created += 1
+                # Update incremental StockItem AlterID baseline so background ticks skip unchanged catalog
+                max_item_alter = max(
+                    (si["alter_id"] for si in stock_items if si.get("alter_id") is not None),
+                    default=None,
+                )
+                if max_item_alter is not None:
+                    base_url = TallyHttpClient.get_url(sync_host, sync_port, sync_url)
+                    cls._load_alter_cache()
+                    cls._endpoint_alter_ids[f"stockitem|{base_url}|{active_company or ''}"] = max_item_alter
+                    cls._save_alter_cache()
 
                 await db.commit()
         except Exception as e:
@@ -3147,7 +3538,7 @@ class TallyBackgroundWorker:
     async def _worker_loop(self):
         # Wait 5 seconds after server startup so FastAPI/DB initialization settles before first Tally poll
         await asyncio.sleep(5)
-        logger.info("[TallyWorker] Polling Tally hosts (bills via lightweight AlterID)...")
+        logger.info("[TallyWorker] Polling Tally hosts (bills & new models via lightweight AlterID)...")
         bill_poll_sec = max(getattr(settings, "tally_sync_interval_seconds", 8) or 8, 5)
         while self._is_running:
             sleep_time = bill_poll_sec
@@ -3172,12 +3563,14 @@ class TallyBackgroundWorker:
                             async with self._lock:
                                 self._is_syncing = True
                                 try:
-                                    # Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
+                                    # 1. Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
                                     await TallySyncService.perform_sync(
                                         session,
                                         source="DIRECT_HTTP",
                                         record_empty_history=False,
                                     )
+                                    # 2. Detect newly created Tally models (e.g. from Purchase bills) via StockItem AlterID (~0.2s idle)
+                                    await TallySyncService.sync_new_stock_items_incremental(session)
                                 except Exception as e:
                                     logger.debug(f"[TallyWorker] Background sync tick: {e}")
                                 finally:

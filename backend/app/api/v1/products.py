@@ -110,6 +110,13 @@ def _apply_product_filters(
     return query
 
 
+_PRODUCT_LIST_ORDER = (
+    (Product.current_stock_qty > 0).desc(),
+    Product.current_stock_qty.desc(),
+    Product.name.asc(),
+)
+
+
 @router.get("", response_model=list[ProductResponse])
 async def list_products(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -138,7 +145,7 @@ async def list_products(
             Category.has_dual_serial.label("has_dual_serial"),
         )
         .join(Category, Product.category_id == Category.id)
-        .order_by(Product.name.asc()),
+        .order_by(*_PRODUCT_LIST_ORDER),
         is_active=is_active,
         category_id=category_id,
         q=q,
@@ -194,7 +201,7 @@ async def list_products_paginated(
             Category.has_dual_serial.label("has_dual_serial"),
         )
         .join(Category, Product.category_id == Category.id)
-        .order_by(Product.name.asc()),
+        .order_by(*_PRODUCT_LIST_ORDER),
         is_active=is_active,
         category_id=category_id,
         q=q,
