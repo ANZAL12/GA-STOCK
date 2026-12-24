@@ -77,6 +77,7 @@ export const StockPage: React.FC = () => {
     opening_stock_qty: 0,
     description: "",
     is_active: true,
+    has_dual_serial: false,
   });
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -640,6 +641,7 @@ export const StockPage: React.FC = () => {
       opening_stock_qty: p.opening_stock_qty,
       description: p.description || "",
       is_active: p.is_active,
+      has_dual_serial: Boolean(p.has_dual_serial),
     });
     setFormError(null);
     setShowMergeSection(false);
@@ -842,6 +844,7 @@ export const StockPage: React.FC = () => {
             description: formData.description?.trim() || null,
             opening_stock_qty: Number(formData.opening_stock_qty) || 0,
             is_active: formData.is_active,
+            has_dual_serial: formData.has_dual_serial,
           }),
         });
         setProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -858,6 +861,7 @@ export const StockPage: React.FC = () => {
             unit: "piece",
             description: formData.description?.trim() || null,
             opening_stock_qty: Number(formData.opening_stock_qty) || 0,
+            has_dual_serial: formData.has_dual_serial,
           }),
         });
         // Instantly display the newly added product on screen!
@@ -868,7 +872,7 @@ export const StockPage: React.FC = () => {
         }
       }
       setIsModalOpen(false);
-      await fetchStock();
+      await fetchStock(true);
     } catch (err: any) {
       setFormError(err.message || "Failed to save product.");
     } finally {
@@ -1854,7 +1858,15 @@ export const StockPage: React.FC = () => {
                 <select
                   required
                   value={formData.category_id}
-                  onChange={(e) => setFormData({ ...formData, category_id: e.target.value })}
+                  onChange={(e) => {
+                    const nextCatId = e.target.value;
+                    const pickedCat = categories.find((c) => c.id === nextCatId);
+                    setFormData({
+                      ...formData,
+                      category_id: nextCatId,
+                      has_dual_serial: pickedCat ? Boolean(pickedCat.has_dual_serial) : formData.has_dual_serial,
+                    });
+                  }}
                   className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#3C3489]/20 focus:border-[#3C3489]"
                 >
                   {categories
@@ -1912,6 +1924,62 @@ export const StockPage: React.FC = () => {
                     </span>
                   )
                 )}
+              </div>
+
+              <div className="sm:col-span-2 p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                    Serial Scanning Mode *
+                  </span>
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    formData.has_dual_serial
+                      ? "bg-purple-50 text-purple-700 border-purple-200"
+                      : "bg-white text-slate-600 border-slate-200"
+                  }`}>
+                    {formData.has_dual_serial ? "Dual Serial (Indoor / Outdoor)" : "Single Serial"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, has_dual_serial: false })}
+                    className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      !formData.has_dual_serial
+                        ? "bg-[#3C3489] text-white border-[#3C3489] shadow-xs"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Single Serial</div>
+                    <div className={`text-[10px] mt-0.5 ${!formData.has_dual_serial ? "text-indigo-100" : "text-slate-500"}`}>
+                      1 serial per unit
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, has_dual_serial: true })}
+                    className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      formData.has_dual_serial
+                        ? "bg-purple-700 text-white border-purple-700 shadow-xs"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Dual Serial (AC)</div>
+                    <div className={`text-[10px] mt-0.5 ${formData.has_dual_serial ? "text-purple-100" : "text-slate-500"}`}>
+                      Indoor + Outdoor (2 serials)
+                    </div>
+                  </button>
+                </div>
+                {(() => {
+                  const selectedCat = categories.find((c) => c.id === formData.category_id);
+                  if (selectedCat && Boolean(selectedCat.has_dual_serial) !== formData.has_dual_serial) {
+                    return (
+                      <p className="text-[11px] text-indigo-700 font-medium">
+                        Saving will place this model in a {formData.has_dual_serial ? "Dual Serial" : "Single Serial"} category so other models in "{selectedCat.name}" stay unchanged.
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               <div className="sm:col-span-2">

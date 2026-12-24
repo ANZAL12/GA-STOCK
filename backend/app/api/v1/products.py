@@ -273,6 +273,92 @@ async def get_product(
     )
 
 
+async def _resolve_category_for_dual_serial(
+    db: AsyncSession,
+    cat: Category,
+    desired_dual: bool,
+) -> tuple[Category, Optional[Category]]:
+    """
+    Resolve an existing or newly created counterpart Category when a product's
+    desired has_dual_serial differs from the selected category.
+    """
+    if desired_dual == cat.has_dual_serial:
+        return cat, None
+
+    base_name = cat.name.strip()
+    stripped_root = re.sub(r"\s+\((?:Dual|Single)(?:\s+[a-f0-9]{4})?\)$", "", base_name, flags=re.IGNORECASE).strip()
+
+    if base_name.lower() in ("general", "general appliances"):
+        candidates = ["General"] if desired_dual else ["General Appliances"]
+    elif desired_dual:
+        candidates = [
+            *([stripped_root] if stripped_root and stripped_root.lower() != base_name.lower() else []),
+            f"{(stripped_root or base_name)[:90]} (Dual)",
+            f"{(stripped_root or base_name)[:95]} AC",
+        ]
+    else:
+        candidates = [
+            *([stripped_root] if stripped_root and stripped_root.lower() != base_name.lower() else []),
+            f"{(stripped_root or base_name)[:88]} (Single)",
+            f"{(stripped_root or base_name)[:85]} Appliances",
+        ]
+
+    # Deduplicate candidate names while preserving priority order
+    seen_cand: set[str] = set()
+    unique_candidates: list[str] = []
+    for c in candidates:
+        low = c.lower()
+        if low not in seen_cand:
+            seen_cand.add(low)
+            unique_candidates.append(c)
+
+    existing_res = await db.execute(
+        select(Category).where(func.lower(Category.name).in_(list(seen_cand)))
+    )
+    existing_by_lower = {c.name.lower(): c for c in existing_res.scalars().all()}
+    alt_cat = next(
+        (
+            existing_by_lower[c.lower()]
+            for c in unique_candidates
+            if c.lower() in existing_by_lower and existing_by_lower[c.lower()].has_dual_serial == desired_dual
+        ),
+        None,
+    )
+    if alt_cat:
+        if not alt_cat.is_active:
+            alt_cat.is_active = True
+        return alt_cat, None
+
+    chosen_name = next((c for c in unique_candidates if c.lower() not in existing_by_lower), None)
+    if not chosen_name:
+        suffix = "Dual" if desired_dual else "Single"
+        chosen_name = f"{(stripped_root or base_name)[:80]} ({suffix} {str(uuid.uuid4())[:4]})"
+
+    created_alt_cat = Category(
+        name=chosen_name[:100],
+        has_dual_serial=desired_dual,
+        is_active=True,
+        source="SYSTEM",
+    )
+    db.add(created_alt_cat)
+    await db.flush()
+    return created_alt_cat, created_alt_cat
+
+
+async def _broadcast_created_category(cat: Optional[Category]) -> None:
+    """Broadcast a newly created counterpart category over WebSocket."""
+    if not cat:
+        return
+    await ws_manager.broadcast("category_created", {
+        "id": str(cat.id),
+        "name": cat.name,
+        "has_dual_serial": cat.has_dual_serial,
+        "is_active": cat.is_active,
+        "source": cat.source,
+        "product_count": 1,
+    })
+
+
 @router.post("", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
 async def create_product(
     req: ProductCreate,
@@ -291,41 +377,8 @@ async def create_product(
 
     target_cat = cat
     created_alt_cat: Optional[Category] = None
-    if req.has_dual_serial is not None and req.has_dual_serial != cat.has_dual_serial:
-        base_name = cat.name.strip()
-        if base_name.lower() == "general":
-            candidates = ["General"] if req.has_dual_serial else ["General Appliances"]
-        elif req.has_dual_serial:
-            candidates = [f"{base_name[:90]} (Dual)", f"{base_name[:95]} AC"]
-        else:
-            candidates = [f"{base_name[:88]} (Single)", f"{base_name[:85]} Appliances"]
-
-        existing_res = await db.execute(
-            select(Category).where(func.lower(Category.name).in_([c.lower() for c in candidates]))
-        )
-        existing_by_lower = {c.name.lower(): c for c in existing_res.scalars().all()}
-        alt_cat = next(
-            (existing_by_lower[c.lower()] for c in candidates if c.lower() in existing_by_lower and existing_by_lower[c.lower()].has_dual_serial == req.has_dual_serial),
-            None,
-        )
-        if alt_cat:
-            if not alt_cat.is_active:
-                alt_cat.is_active = True
-            target_cat = alt_cat
-        else:
-            chosen_name = next((c for c in candidates if c.lower() not in existing_by_lower), None)
-            if not chosen_name:
-                suffix = "Dual" if req.has_dual_serial else "Single"
-                chosen_name = f"{base_name[:80]} ({suffix} {str(uuid.uuid4())[:4]})"
-            created_alt_cat = Category(
-                name=chosen_name[:100],
-                has_dual_serial=req.has_dual_serial,
-                is_active=True,
-                source="SYSTEM",
-            )
-            db.add(created_alt_cat)
-            await db.flush()
-            target_cat = created_alt_cat
+    if req.has_dual_serial is not None:
+        target_cat, created_alt_cat = await _resolve_category_for_dual_serial(db, cat, req.has_dual_serial)
 
     # Verify SKU uniqueness if provided
     clean_sku = req.sku.strip() if req.sku else None
@@ -373,15 +426,7 @@ async def create_product(
     await db.commit()
     await db.refresh(product)
 
-    if created_alt_cat:
-        await ws_manager.broadcast("category_created", {
-            "id": str(created_alt_cat.id),
-            "name": created_alt_cat.name,
-            "has_dual_serial": created_alt_cat.has_dual_serial,
-            "is_active": created_alt_cat.is_active,
-            "source": created_alt_cat.source,
-            "product_count": 1,
-        })
+    await _broadcast_created_category(created_alt_cat)
 
     resp = ProductResponse.model_validate(product)
     resp.category_name = target_cat.name
@@ -516,11 +561,17 @@ async def update_product(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
 
-    if req.category_id is not None:
-        cat_res = await db.execute(select(Category).where(Category.id == req.category_id))
-        cat = cat_res.scalar_one_or_none()
-        if not cat:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected category does not exist")
+    created_alt_cat: Optional[Category] = None
+    target_cat_id = req.category_id if req.category_id is not None else product.category_id
+    cat_res = await db.execute(select(Category).where(Category.id == target_cat_id))
+    cat = cat_res.scalar_one_or_none()
+    if req.category_id is not None and not cat:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected category does not exist")
+
+    if cat and req.has_dual_serial is not None and req.has_dual_serial != cat.has_dual_serial:
+        target_cat, created_alt_cat = await _resolve_category_for_dual_serial(db, cat, req.has_dual_serial)
+        product.category_id = target_cat.id
+    elif req.category_id is not None:
         product.category_id = req.category_id
 
     if req.sku is not None:
@@ -606,6 +657,7 @@ async def update_product(
         dispatched_map.get(product.id, 0),
     )
 
+    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 
@@ -710,6 +762,7 @@ async def merge_products(
     )
 
     await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
+    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     await ws_manager.broadcast(
         "stock_updated",
@@ -758,6 +811,7 @@ async def deactivate_product(
     )
 
     await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
+    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 
@@ -801,6 +855,7 @@ async def reactivate_product(
         dispatched_map.get(product.id, 0),
     )
 
+    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 
@@ -935,6 +990,7 @@ async def assign_product_brand(
         dispatched_map.get(product.id, 0),
     )
 
+    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 

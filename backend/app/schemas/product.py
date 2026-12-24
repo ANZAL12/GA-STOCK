@@ -37,6 +37,7 @@ class ProductUpdate(BaseModel):
     serial_number_required: Optional[bool] = None
     description: Optional[str] = None
     is_active: Optional[bool] = None
+    has_dual_serial: Optional[bool] = None
     # opening_stock_qty can only be adjusted if has_had_inward is False
     opening_stock_qty: Optional[int] = Field(None, ge=0)
 

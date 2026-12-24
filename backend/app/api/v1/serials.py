@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 import openpyxl
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
@@ -1243,7 +1243,11 @@ async def delete_serial(
     Reconciles product stock count, removes inward references, and audits the deletion.
     """
     if serial_id.startswith("outward_"):
-        outward_uuid = uuid.UUID(serial_id.replace("outward_", ""))
+        try:
+            outward_uuid = uuid.UUID(serial_id.replace("outward_", ""))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid outward serial ID format.")
+
         line_res = await db.execute(
             select(OutwardLine).where(OutwardLine.id == outward_uuid).with_for_update()
         )
@@ -1256,21 +1260,70 @@ async def delete_serial(
         )
         product = prod_res.scalar_one_or_none()
 
+        batch_res = await db.execute(
+            select(OutwardBatch).where(OutwardBatch.id == outward_line.batch_id).with_for_update()
+        )
+        batch = batch_res.scalar_one_or_none()
+
         deleted_text = outward_line.serial_text
+        clean_serial = deleted_text.strip().upper()
         product_id_str = str(outward_line.product_id)
+        was_matched = bool(outward_line.is_matched or outward_line.serial_number_id is not None)
+        was_cancelled = bool(outward_line.is_cancelled or (batch and batch.is_cancelled))
 
-        # Restore stock if this outward was deducted
-        if product:
-            product.current_stock_qty += 1
+        if was_matched and not was_cancelled:
+            if outward_line.serial_number_id:
+                sn = await db.get(SerialNumber, outward_line.serial_number_id, with_for_update=True)
+                if sn and sn.status == SerialStatus.dispatched:
+                    sn.status = SerialStatus.available
+                    sn.last_shop_id = None
+                    db.add(
+                        SerialHistory(
+                            serial_number_id=sn.id,
+                            serial_text=clean_serial,
+                            action=HistoryAction.returned,
+                            from_status=SerialStatus.dispatched,
+                            to_status=SerialStatus.available,
+                            shop_id=outward_line.shop_id,
+                            outward_batch_id=outward_line.batch_id,
+                            is_matched=True,
+                            user_id=admin.id,
+                            remarks=f"Matched serial '{clean_serial}' deleted from outward record and returned to inward stock.",
+                        )
+                    )
+            if product:
+                product.current_stock_qty += 1
+        elif not was_matched:
+            # Unmatched / recorded-only outward serials never decremented stock on dispatch
+            await db.execute(
+                delete(SerialHistory).where(
+                    func.upper(SerialHistory.serial_text) == clean_serial,
+                    (SerialHistory.outward_batch_id == outward_line.batch_id) | (SerialHistory.serial_number_id.is_(None)),
+                )
+            )
 
+        batch_id_ref = outward_line.batch_id
         await db.delete(outward_line)
+        await db.flush()
+
+        if batch:
+            rem_lines = (
+                await db.execute(select(OutwardLine).where(OutwardLine.batch_id == batch_id_ref))
+            ).scalars().all()
+            if not rem_lines:
+                await db.delete(batch)
+            else:
+                batch.quantity = len(rem_lines)
+                batch.matched_count = sum(1 for l in rem_lines if l.is_matched)
+                batch.unmatched_count = sum(1 for l in rem_lines if not l.is_matched and not l.is_flagged_for_review)
+                batch.flagged_count = sum(1 for l in rem_lines if l.is_flagged_for_review)
 
         audit = AuditLog(
             user_id=admin.id,
             action="SERIAL_DELETED",
             entity_type="outward_line",
             entity_id=str(outward_uuid),
-            details={"serial": deleted_text, "product_id": product_id_str},
+            details={"serial": deleted_text, "product_id": product_id_str, "was_matched": was_matched},
         )
         db.add(audit)
         await db.commit()
