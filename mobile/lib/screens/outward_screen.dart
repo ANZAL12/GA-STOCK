@@ -20,6 +20,7 @@ import '../services/session_recovery_service.dart';
 import 'print_bill_screen.dart';
 import '../widgets/brand_selection_dialog.dart';
 import '../widgets/flush_lag_button.dart';
+import '../widgets/search_matcher.dart';
 
 class OutwardScreen extends StatefulWidget {
   final SessionDraft? restoredDraft;
@@ -2243,12 +2244,9 @@ class _OutwardScreenState extends State<OutwardScreen> {
 
             // Strictly restrict to only models in this Tally bill when dispatching a Tally bill
             final sourceProducts = isTallyMode ? _tallyBillProducts : _products;
-            final filteredProds = sourceProducts.where((p) {
-              final q = sheetSearch.toLowerCase();
-              return p.name.toLowerCase().contains(q) ||
-                  p.brand.toLowerCase().contains(q) ||
-                  p.model.toLowerCase().contains(q);
-            }).toList();
+            final filteredProds = sourceProducts
+                .where((p) => matchesProductSearch(p, sheetSearch))
+                .toList();
 
             return Container(
               height: MediaQuery.of(context).size.height * 0.78,
@@ -4416,10 +4414,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
   Widget _buildShopSelector() {
     if (_loadingShops || _loadingProducts) return const Center(child: CircularProgressIndicator());
 
-    final filtered = _shops.where((s) {
-      final q = _shopSearch.toLowerCase();
-      return s.name.toLowerCase().contains(q) || s.city.toLowerCase().contains(q);
-    }).toList();
+    final filtered = _shops.where((s) => matchesShopSearch(s, _shopSearch)).toList();
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -4600,12 +4595,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
   Widget _buildModelAndRefSelector() {
     final isTallyMode = _tallyVoucher != null;
     final sourceProducts = isTallyMode ? _tallyBillProducts : _products;
-    final filtered = sourceProducts.where((p) {
-      final q = _productSearch.toLowerCase();
-      return p.name.toLowerCase().contains(q) ||
-          p.brand.toLowerCase().contains(q) ||
-          p.model.toLowerCase().contains(q);
-    }).toList();
+    final filtered = sourceProducts.where((p) => matchesProductSearch(p, _productSearch)).toList();
 
     return Padding(
       padding: EdgeInsets.symmetric(

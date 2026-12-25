@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/offline_queue_service.dart';
 import '../widgets/responsive_utils.dart';
+import '../widgets/search_matcher.dart';
 import '../widgets/uppercase_formatter.dart';
 
 class OfflineQueueScreen extends StatefulWidget {
@@ -650,15 +651,16 @@ class _BatchDetailsSheetState extends State<_BatchDetailsSheet> {
     final isInward = _batch.type == QueueType.inward;
     final allSerials = _batch.serialDetails;
 
-    final filteredSerials = _searchQuery.isEmpty
+    final filteredSerials = _searchQuery.trim().isEmpty
         ? allSerials
-        : allSerials.where((s) {
-            final q = _searchQuery.toLowerCase();
-            return s.serialNumber.toLowerCase().contains(q) ||
-                s.productName.toLowerCase().contains(q) ||
-                s.model.toLowerCase().contains(q) ||
-                s.brand.toLowerCase().contains(q);
-          }).toList();
+        : allSerials
+            .where((s) => matchesFlexibleSearch(_searchQuery, [
+                  s.serialNumber,
+                  s.productName,
+                  s.model,
+                  s.brand,
+                ]))
+            .toList();
 
     return ConstrainedBox(
       constraints: BoxConstraints(

@@ -83,6 +83,8 @@ export const OverviewPage: React.FC = () => {
   useWebSocket((event) => {
     if (
       event === "stock_updated" ||
+      event === "inward_pending" ||
+      event === "inward_verified" ||
       event === "product_created" ||
       event === "product_updated" ||
       event === "product_deleted" ||
@@ -235,6 +237,19 @@ export const OverviewPage: React.FC = () => {
         dotColor: "bg-amber-500",
         badgeClass: "bg-amber-50 text-amber-700 border-amber-200/80",
         to: "/devices",
+      });
+    }
+
+    if ((att.pending_inward_verifications ?? 0) > 0 && isAdmin) {
+      const cnt = att.pending_inward_verifications ?? 0;
+      items.unshift({
+        id: "pending-inward",
+        title: "Pending Mobile Inward Verification",
+        description: `${cnt} mobile inward batch${cnt > 1 ? "es" : ""} awaiting Admin approval before stock updates`,
+        badge: `${cnt} to verify`,
+        dotColor: "bg-indigo-600",
+        badgeClass: "bg-indigo-50 text-indigo-700 border-indigo-200/80",
+        to: "/inward-verify",
       });
     }
 

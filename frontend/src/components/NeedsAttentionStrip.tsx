@@ -7,7 +7,8 @@ import {
   Flag, 
   Wrench, 
   Smartphone, 
-  ArchiveX 
+  ArchiveX,
+  ClipboardCheck,
 } from "lucide-react";
 
 interface Props {
@@ -89,6 +90,19 @@ export const NeedsAttentionStrip: React.FC<Props> = ({ data }) => {
           >
             <Smartphone size={13} className="text-purple-600" />
             <span>{data.pending_devices} phone{data.pending_devices > 1 ? "s" : ""} awaiting approval</span>
+          </Link>
+        )}
+
+        {(data.pending_inward_verifications ?? 0) > 0 && (
+          <Link
+            to="/inward-verify"
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100 transition-colors"
+          >
+            <ClipboardCheck size={13} className="text-indigo-600" />
+            <span>
+              {data.pending_inward_verifications} mobile inward
+              {(data.pending_inward_verifications ?? 0) > 1 ? "s" : ""} awaiting verification
+            </span>
           </Link>
         )}
       </div>

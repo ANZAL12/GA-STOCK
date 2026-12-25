@@ -10,6 +10,7 @@ class NeedsAttentionPills(BaseModel):
     damaged_units: int = 0
     under_repair_units: int = 0
     pending_devices: int = 0
+    pending_inward_verifications: int = 0
     all_clear: bool = True
 
 

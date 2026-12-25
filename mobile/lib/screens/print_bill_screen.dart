@@ -11,6 +11,7 @@ import '../widgets/responsive_utils.dart';
 import '../widgets/top_toast.dart';
 import '../widgets/uppercase_formatter.dart';
 import '../widgets/office_pc_confirm_dialog.dart';
+import '../widgets/search_matcher.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  PrintBillScreen – list bills and print/share as PDF
@@ -2228,7 +2229,9 @@ class _BillDetailScreenState extends State<BillDetailScreen> {
     // Filter lines if query is not empty
     final filteredBatches = batches.map((b) {
       if (query.isEmpty) return b;
-      final matchedLines = b.lines.where((l) => l.serialText.toUpperCase().contains(query)).toList();
+      final matchedLines = b.lines
+          .where((l) => matchesFlexibleSearch(query, [l.serialText]))
+          .toList();
       return BillBatch(
         batchId: b.batchId,
         productId: b.productId,

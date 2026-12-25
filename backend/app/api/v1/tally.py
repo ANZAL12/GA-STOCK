@@ -1127,6 +1127,45 @@ async def trigger_masters_sync(
         )
 
 
+@router.post("/sync-latest-stock-items")
+async def sync_latest_tally_stock_items(
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    company_name: Optional[str] = Query(None, description="Override company name"),
+) -> dict:
+    """
+    Incrementally fetch only newly added StockItems from Tally (via $AlterID)
+    and return them with Brand and Category populated for Admin model mapping.
+    """
+    total_created, created_pairs, tally_reachable = await TallySyncService.sync_new_stock_items_detailed(
+        db=db,
+        company_name=company_name,
+        force=True,
+    )
+
+    created_products: list[ProductResponse] = []
+    for prod, cat in created_pairs:
+        resp = ProductResponse.model_validate(prod)
+        resp.category_name = cat.name
+        resp.has_dual_serial = bool(cat.has_dual_serial)
+        created_products.append(resp)
+
+    if not tally_reachable:
+        msg = "TallyPrime is currently unreachable or disabled. Check Tally connection."
+    elif total_created > 0:
+        msg = f"Fetched {total_created} newly added model(s) from Tally."
+    else:
+        msg = "No new models found in Tally since the last check."
+
+    return {
+        "status": "SUCCESS" if tally_reachable else "OFFLINE",
+        "tally_reachable": tally_reachable,
+        "new_count": total_created,
+        "created_products": created_products,
+        "message": msg,
+    }
+
+
 @router.get("/sync-status", response_model=TallySyncStatusResponse)
 async def get_sync_status(
     current_user: Annotated[User, Depends(get_current_user)],

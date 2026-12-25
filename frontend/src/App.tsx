@@ -13,6 +13,7 @@ const BillsPage = lazy(() => import("./pages/BillsPage").then(m => ({ default: m
 const ReportsPage = lazy(() => import("./pages/ReportsPage").then(m => ({ default: m.ReportsPage })));
 const UsersPage = lazy(() => import("./pages/UsersPage").then(m => ({ default: m.UsersPage })));
 const DevicesPage = lazy(() => import("./pages/DevicesPage").then(m => ({ default: m.DevicesPage })));
+const InwardVerificationPage = lazy(() => import("./pages/InwardVerificationPage").then(m => ({ default: m.InwardVerificationPage })));
 const ImportSerialsPage = lazy(() => import("./pages/ImportSerialsPage").then(m => ({ default: m.ImportSerialsPage })));
 const SettingsPage = lazy(() => import("./pages/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const BackupPage = lazy(() => import("./pages/BackupPage").then(m => ({ default: m.BackupPage })));
@@ -45,6 +46,7 @@ export const App: React.FC = () => {
             {/* Admin-only Routes */}
             <Route element={<ProtectedLayout requireAdmin={true} />}>
               <Route path="/import-serials" element={<ImportSerialsPage />} />
+              <Route path="/inward-verify" element={<InwardVerificationPage />} />
               <Route path="/users" element={<UsersPage />} />
               <Route path="/devices" element={<DevicesPage />} />
               <Route path="/settings" element={<SettingsPage />} />

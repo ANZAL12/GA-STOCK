@@ -1063,9 +1063,9 @@ class ApiService {
   }
 
   Future<Product> createProduct({
-    required String brand,
+    String? brand,
     required String model,
-    required String categoryId,
+    String? categoryId,
     String? name,
     String? sku,
     String? sizeCapacity,
@@ -1076,17 +1076,19 @@ class ApiService {
     bool? hasDualSerial,
     bool allowOfflineFallback = true,
   }) async {
-    final cleanBrand = brand.trim().toUpperCase();
+    final cleanBrand = (brand ?? '').trim().toUpperCase();
     final cleanModel = model.trim().toUpperCase();
+    final cleanCategoryId = (categoryId ?? '').trim();
     final autoName = (name != null && name.trim().isNotEmpty)
         ? name.trim().toUpperCase()
-        : '$cleanBrand $cleanModel';
+        : (cleanBrand.isEmpty || cleanBrand == 'PENDING' ? cleanModel : '$cleanBrand $cleanModel');
 
     final payload = {
       'name': autoName,
-      'brand': cleanBrand,
+      if (cleanBrand.isNotEmpty) 'brand': cleanBrand,
       'model': cleanModel,
-      'category_id': categoryId,
+      if (cleanCategoryId.isNotEmpty && !cleanCategoryId.startsWith('offline_default_'))
+        'category_id': cleanCategoryId,
       if (sku != null && sku.trim().isNotEmpty) 'sku': sku.trim(),
       if (sizeCapacity != null && sizeCapacity.trim().isNotEmpty) 'size_capacity': sizeCapacity.trim(),
       'unit': unit,
@@ -1097,11 +1099,11 @@ class ApiService {
     };
 
     // If device is offline or category is an offline-created category, create offline directly
-    if (allowOfflineFallback && (!OfflineManager().isOnline || categoryId.startsWith('offline_'))) {
+    if (allowOfflineFallback && (!OfflineManager().isOnline || cleanCategoryId.startsWith('offline_'))) {
       return _createProductOffline(
-        brand: cleanBrand,
+        brand: cleanBrand.isEmpty ? 'PENDING' : cleanBrand,
         model: cleanModel,
-        categoryId: categoryId,
+        categoryId: cleanCategoryId,
         name: autoName,
         sku: sku,
         sizeCapacity: sizeCapacity,
@@ -1124,7 +1126,7 @@ class ApiService {
         final newProd = Product.fromJson(data);
         updateCachedProduct(newProd);
         OfflineManager().updateProduct(newProd);
-        if (newProd.categoryId != categoryId) {
+        if (cleanCategoryId.isNotEmpty && newProd.categoryId != cleanCategoryId) {
           _cachedCategories = null;
         }
         return newProd;
@@ -1145,9 +1147,9 @@ class ApiService {
           errStr.contains('Failed host lookup'))) {
         OfflineManager().markOffline();
         return _createProductOffline(
-          brand: cleanBrand,
+          brand: cleanBrand.isEmpty ? 'PENDING' : cleanBrand,
           model: cleanModel,
-          categoryId: categoryId,
+          categoryId: cleanCategoryId,
           name: autoName,
           sku: sku,
           sizeCapacity: sizeCapacity,
@@ -1165,7 +1167,7 @@ class ApiService {
   Future<Product> _createProductOffline({
     required String brand,
     required String model,
-    required String categoryId,
+    String? categoryId,
     required String name,
     String? sku,
     String? sizeCapacity,
@@ -1176,17 +1178,24 @@ class ApiService {
     bool? hasDualSerial,
   }) async {
     final tempId = 'offline_prod_${const Uuid().v4()}';
-    final cat = OfflineManager().getCategoryById(categoryId) ??
-        _cachedCategories?.firstWhere((c) => c.id == categoryId, orElse: () => Category(id: categoryId, name: 'General'));
+    final effectiveCatId = (categoryId != null && categoryId.isNotEmpty)
+        ? categoryId
+        : (hasDualSerial == true ? 'offline_default_dual' : 'offline_default_single');
+    final defaultCatName = hasDualSerial == true ? 'General' : 'General Appliances';
+    final cat = OfflineManager().getCategoryById(effectiveCatId) ??
+        _cachedCategories?.firstWhere(
+          (c) => c.id == effectiveCatId,
+          orElse: () => Category(id: effectiveCatId, name: defaultCatName, hasDualSerial: hasDualSerial ?? false),
+        );
 
     final newProd = Product(
       id: tempId,
       name: name,
       sku: sku,
-      categoryId: categoryId,
-      categoryName: cat?.name ?? 'General',
+      categoryId: effectiveCatId,
+      categoryName: cat?.name ?? defaultCatName,
       hasDualSerial: hasDualSerial ?? cat?.hasDualSerial ?? false,
-      brand: brand.trim().toUpperCase(),
+      brand: brand.trim().isEmpty ? 'PENDING' : brand.trim().toUpperCase(),
       model: model.trim().toUpperCase(),
       sizeCapacity: sizeCapacity,
       unit: unit,
@@ -1200,10 +1209,10 @@ class ApiService {
 
     await OfflineQueueService().enqueueProduct(QueuedProduct(
       tempId: tempId,
-      brand: brand,
+      brand: brand.trim().isEmpty ? 'PENDING' : brand,
       model: model,
-      categoryId: categoryId,
-      categoryName: cat?.name,
+      categoryId: effectiveCatId,
+      categoryName: cat?.name ?? defaultCatName,
       name: name,
       sku: sku,
       sizeCapacity: sizeCapacity,

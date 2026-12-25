@@ -80,13 +80,17 @@ def _apply_product_filters(
     is_active: Optional[bool],
     category_id: Optional[uuid.UUID],
     q: Optional[str],
+    source: Optional[str] = None,
 ):
-    """Apply active status, category, and multi-token search filters to a Product+Category query."""
+    """Apply active status, category, source, and multi-token search filters to a Product+Category query."""
     if is_active is not None:
         query = query.where(Product.is_active == is_active)
 
     if category_id:
         query = query.where(Product.category_id == category_id)
+
+    if source and source.strip():
+        query = query.where(func.upper(Product.source) == source.strip().upper())
 
     if q and q.strip():
         tokens = [t.strip().lower() for t in q.strip().split() if t.strip()]
@@ -168,6 +172,8 @@ async def list_products_paginated(
     q: Optional[str] = Query(None, description="Search query across name, brand, model, SKU"),
     category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    source: Optional[str] = Query(None, description="Filter by source: e.g. TALLY or MANUAL"),
+    sort: Optional[str] = Query(None, description="Optional sort: 'newest'"),
     limit: int = Query(48, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> PaginatedProductResponse:
@@ -191,8 +197,15 @@ async def list_products_paginated(
         is_active=is_active,
         category_id=category_id,
         q=q,
+        source=source,
     )
     total = int((await db.execute(count_query)).scalar_one() or 0)
+
+    order_clauses = (
+        (Product.created_at.desc(), Product.name.asc())
+        if sort and sort.strip().lower() == "newest"
+        else _PRODUCT_LIST_ORDER
+    )
 
     data_query = _apply_product_filters(
         select(
@@ -201,10 +214,11 @@ async def list_products_paginated(
             Category.has_dual_serial.label("has_dual_serial"),
         )
         .join(Category, Product.category_id == Category.id)
-        .order_by(*_PRODUCT_LIST_ORDER),
+        .order_by(*order_clauses),
         is_active=is_active,
         category_id=category_id,
         q=q,
+        source=source,
     ).limit(limit).offset(offset)
 
     rows = (await db.execute(data_query)).all()
@@ -374,18 +388,56 @@ async def create_product(
 ) -> ProductResponse:
     """
     Add a new product model (accessible by staff and admin).
-    Initial current_stock_qty starts equal to opening_stock_qty.
+    Mobile may omit brand and category_id (auto-resolved to PENDING/default category)
+    so Admin maps the official Tally brand/category during verification.
     """
-    # Verify category exists
-    cat_res = await db.execute(select(Category).where(Category.id == req.category_id))
-    cat = cat_res.scalar_one_or_none()
-    if not cat:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected category does not exist")
+    clean_model = req.model.strip()
+    clean_brand = req.brand.strip() if req.brand and req.brand.strip() else "PENDING"
+    clean_name = (
+        req.name.strip()
+        if req.name and req.name.strip()
+        else (clean_model if clean_brand == "PENDING" else f"{clean_brand} {clean_model}".strip())
+    )
 
-    target_cat = cat
     created_alt_cat: Optional[Category] = None
-    if req.has_dual_serial is not None:
-        target_cat, created_alt_cat = await _resolve_category_for_dual_serial(db, cat, req.has_dual_serial)
+    if req.category_id is not None:
+        cat_res = await db.execute(select(Category).where(Category.id == req.category_id))
+        cat = cat_res.scalar_one_or_none()
+        if not cat:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected category does not exist")
+        target_cat = cat
+        if req.has_dual_serial is not None:
+            target_cat, created_alt_cat = await _resolve_category_for_dual_serial(db, cat, req.has_dual_serial)
+    else:
+        desired_dual = bool(req.has_dual_serial)
+        preferred_names = ["General", "AC"] if desired_dual else ["General Appliances", "General (Single)"]
+        cat_res = await db.execute(
+            select(Category).where(
+                func.lower(Category.name).in_([n.lower() for n in preferred_names]),
+                Category.has_dual_serial == desired_dual,
+                Category.is_active == True,
+            )
+        )
+        target_cat = cat_res.scalars().first()
+        if not target_cat:
+            fallback_res = await db.execute(
+                select(Category).where(
+                    Category.has_dual_serial == desired_dual,
+                    Category.is_active == True,
+                ).limit(1)
+            )
+            target_cat = fallback_res.scalar_one_or_none()
+        if not target_cat:
+            def_name = "General" if desired_dual else "General Appliances"
+            target_cat = Category(
+                name=def_name,
+                has_dual_serial=desired_dual,
+                is_active=True,
+                source="MANUAL",
+            )
+            db.add(target_cat)
+            await db.flush()
+            created_alt_cat = target_cat
 
     # Verify SKU uniqueness if provided
     clean_sku = req.sku.strip() if req.sku else None
@@ -397,11 +449,11 @@ async def create_product(
     opening_qty = max(0, req.opening_stock_qty)
 
     product = Product(
-        name=req.name.strip(),
+        name=clean_name,
         sku=clean_sku,
         category_id=target_cat.id,
-        brand=req.brand.strip(),
-        model=req.model.strip(),
+        brand=clean_brand,
+        model=clean_model,
         size_capacity=req.size_capacity.strip() if req.size_capacity else None,
         unit=req.unit.strip() if req.unit else "piece",
         serial_number_required=req.serial_number_required,

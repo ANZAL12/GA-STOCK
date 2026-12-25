@@ -9,6 +9,7 @@ import '../services/offline_manager.dart';
 import '../services/sound_service.dart';
 import '../services/websocket_service.dart';
 import '../widgets/brand_selection_dialog.dart';
+import '../widgets/search_matcher.dart';
 import '../widgets/top_toast.dart';
 import 'outward_screen.dart';
 
@@ -55,12 +56,14 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
   int _loadSeq = 0;
 
   bool _matchesSearch(TallySalesVoucher v, [String? rawQuery]) {
-    final q = (rawQuery ?? _searchController.text).trim().toLowerCase();
+    final q = (rawQuery ?? _searchController.text).trim();
     if (q.isEmpty) return true;
-    return v.voucherNumber.toLowerCase().contains(q) ||
-        v.partyName.toLowerCase().contains(q) ||
-        (v.partyLedgerName ?? '').toLowerCase().contains(q) ||
-        (v.buyerName ?? '').toLowerCase().contains(q);
+    return matchesFlexibleSearch(q, [
+      v.voucherNumber,
+      v.partyName,
+      v.partyLedgerName,
+      v.buyerName,
+    ]);
   }
 
   List<TallySalesVoucher> _filterVouchers(Iterable<TallySalesVoucher> source, [String? rawQuery]) {

@@ -2414,29 +2414,30 @@ class TallySyncService:
         return products_created, products_updated, synced_product_ids, created_prods, created_cats
 
     @classmethod
-    async def sync_new_stock_items_incremental(
+    async def sync_new_stock_items_detailed(
         cls,
         db: AsyncSession,
         company_name: Optional[str] = None,
-    ) -> int:
+        force: bool = False,
+    ) -> Tuple[int, List[Tuple[Product, Category]], bool]:
         """
         Ultra-lightweight incremental StockItem poll using $AlterID > last_item_alter_id.
-        Returns 0 immediately on idle ticks (~0.2s HTTP check, 0 DB queries); automatically creates
-        newly added Tally models (e.g. entered on a Purchase bill) at 0 physical stock so staff
-        can scan Inward serials immediately without lagging Tally.
+        Returns (total_created, created_product_cat_pairs, tally_reachable).
+        When force=True (Admin button click), runs even if background auto_sync is disabled.
         """
         cfg = await cls.get_or_create_config(db)
         tally_settings = cls.get_tally_settings()
-        if not tally_settings.get("auto_sync", True) or not cfg.is_enabled or not cfg.auto_sync:
-            return 0
-        if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
-            return 0
+        if not force:
+            if not tally_settings.get("auto_sync", True) or not cfg.is_enabled or not cfg.auto_sync:
+                return 0, [], False
+            if not tally_settings.get("enable_tally_1", True) and not tally_settings.get("enable_tally_2", True):
+                return 0, [], False
 
         endpoints = cls.get_configured_endpoints(cfg)
-        probes = await cls._get_probe_results(endpoints, force_probe=False, timeout=3.0)
+        probes = await cls._get_probe_results(endpoints, force_probe=force, timeout=3.0)
         reachable = [p for p in probes if p[3]]
         if not reachable:
-            return 0
+            return 0, [], False
 
         cls._load_alter_cache()
         alter_cache_dirty = False
@@ -2456,7 +2457,7 @@ class TallySyncService:
                 continue
 
             base_url = TallyHttpClient.get_url(ep_host, ep_port, ep_url)
-            if time.time() < cls._endpoint_cooldown_until.get(base_url, 0.0):
+            if not force and time.time() < cls._endpoint_cooldown_until.get(base_url, 0.0):
                 continue
 
             target_companies = cls._resolve_target_companies(ep_companies, company_name)
@@ -2471,7 +2472,7 @@ class TallySyncService:
                 item_alter_id = cls._endpoint_alter_ids.get(item_alter_key)
 
                 try:
-                    if item_alter_id is None:
+                    if item_alter_id is None and not force:
                         seed_req = TallyXmlBuilder.build_max_stock_item_alter_id_request(company_name=comp)
                         seed_resp = await TallyHttpClient.post_xml(ep_host, ep_port, seed_req, ep_url, timeout=15.0)
                         if seed_resp:
@@ -2486,20 +2487,24 @@ class TallySyncService:
                         continue
 
                     req_si = TallyXmlBuilder.build_stock_items_request(company_name=comp, alter_id=item_alter_id)
-                    resp_si = await TallyHttpClient.post_xml(ep_host, ep_port, req_si, ep_url, timeout=15.0)
+                    resp_si = await TallyHttpClient.post_xml(ep_host, ep_port, req_si, ep_url, timeout=20.0)
                     if not resp_si:
                         continue
 
                     parsed_items = TallyXmlParser.parse_stock_items(resp_si)
-                    delta = [
-                        it for it in parsed_items
-                        if it.get("alter_id") is None or it["alter_id"] > item_alter_id
-                    ]
+                    delta = (
+                        parsed_items
+                        if item_alter_id is None
+                        else [
+                            it for it in parsed_items
+                            if it.get("alter_id") is None or it["alter_id"] > item_alter_id
+                        ]
+                    )
                     max_seen = max(
                         (it["alter_id"] for it in parsed_items if it.get("alter_id") is not None),
-                        default=item_alter_id,
+                        default=item_alter_id or 0,
                     )
-                    if max_seen > item_alter_id:
+                    if item_alter_id is None or max_seen > item_alter_id:
                         cls._endpoint_alter_ids[item_alter_key] = max_seen
                         alter_cache_dirty = True
 
@@ -2591,6 +2596,20 @@ class TallySyncService:
         if alter_cache_dirty:
             cls._save_alter_cache()
 
+        return total_created, all_created_prods, True
+
+    @classmethod
+    async def sync_new_stock_items_incremental(
+        cls,
+        db: AsyncSession,
+        company_name: Optional[str] = None,
+    ) -> int:
+        """Background tick wrapper returning only the count of newly created Tally models."""
+        total_created, _, _ = await cls.sync_new_stock_items_detailed(
+            db=db,
+            company_name=company_name,
+            force=False,
+        )
         return total_created
 
     @classmethod

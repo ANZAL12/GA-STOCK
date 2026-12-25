@@ -749,7 +749,7 @@ class OfflineQueueService {
           realProduct = await api.createProduct(
             brand: p.brand,
             model: p.model,
-            categoryId: effectiveCatId,
+            categoryId: effectiveCatId.startsWith('offline_default_') ? null : effectiveCatId,
             name: p.name,
             sku: p.sku,
             sizeCapacity: p.sizeCapacity,

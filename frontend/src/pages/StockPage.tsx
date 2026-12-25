@@ -1220,6 +1220,14 @@ export const StockPage: React.FC = () => {
                       Part No: {p.tally_part_number}
                     </span>
                   )}
+                  {p.source === "MANUAL" && (
+                    <span
+                      className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full"
+                      title="Added manually — not yet synced from TallyPrime"
+                    >
+                      NEW (Not in Tally)
+                    </span>
+                  )}
                   {p.has_dual_serial && (
                     <span className="text-[10px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
                       Dual Serial (Indoor / Outdoor)

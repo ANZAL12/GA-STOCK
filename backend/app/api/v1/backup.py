@@ -346,6 +346,8 @@ def _reconcile_foreign_keys(
     for ib in prepared.get("inward_batches", []):
         if ib.get("received_by_user_id") not in known_user_ids:
             ib["received_by_user_id"] = admin_id
+        if ib.get("verified_by_user_id") and ib.get("verified_by_user_id") not in known_user_ids:
+            ib["verified_by_user_id"] = None
 
     for ob in prepared.get("outward_batches", []):
         if ob.get("dispatched_by_user_id") not in known_user_ids:

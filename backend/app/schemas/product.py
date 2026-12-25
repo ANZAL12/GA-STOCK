@@ -5,10 +5,10 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 
 class ProductCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=255)
+    name: Optional[str] = Field(None, max_length=255)
     sku: Optional[str] = Field(None, max_length=100)
-    category_id: uuid.UUID
-    brand: str = Field(..., min_length=1, max_length=100)
+    category_id: Optional[uuid.UUID] = None
+    brand: Optional[str] = Field(None, max_length=100)
     model: str = Field(..., min_length=1, max_length=255)
     size_capacity: Optional[str] = Field(None, max_length=100)
     unit: str = Field("piece", max_length=50)

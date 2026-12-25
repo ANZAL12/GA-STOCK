@@ -4,7 +4,8 @@ import '../services/api_service.dart';
 import 'responsive_utils.dart';
 import 'uppercase_formatter.dart';
 
-/// Shows a dialog to add a new Product Model matching the Master Product Catalog.
+/// Shows a lightweight dialog on mobile to add a new Product Model
+/// (Model Number + Unit Type only; Admin maps official Brand & Category from Tally).
 /// Returns the newly created [Product], or `null` if cancelled.
 Future<Product?> showAddProductDialog(
   BuildContext context, {
@@ -39,181 +40,23 @@ class _AddProductDialogState extends State<AddProductDialog> {
   final _formKey = GlobalKey<FormState>();
   final ApiService _api = ApiService();
 
-  late final TextEditingController _brandController;
   late final TextEditingController _modelController;
 
-  List<Category> _categories = [];
-  Category? _selectedCategory;
-  bool _loadingCategories = true;
   bool? _isDualSerial;
   bool _unitTypeError = false;
-
-  List<String> _previouslyAddedBrands = [];
-  bool _loadingBrands = true;
-  bool _hideBrandSuggestions = false;
-
   bool _isSubmitting = false;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
-    _brandController = TextEditingController(text: (widget.initialBrand ?? '').toUpperCase());
     _modelController = TextEditingController(text: (widget.initialModel ?? '').toUpperCase());
-    _loadData();
   }
 
   @override
   void dispose() {
-    _brandController.dispose();
     _modelController.dispose();
     super.dispose();
-  }
-
-  Future<void> _loadData() async {
-    await Future.wait([
-      _loadCategories(),
-      _loadBrands(),
-    ]);
-  }
-
-  Future<void> _loadCategories() async {
-    try {
-      final list = await _api.getCategories();
-      if (mounted) {
-        setState(() {
-          _categories = list;
-          _loadingCategories = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _loadingCategories = false);
-      }
-    }
-  }
-
-  Future<void> _loadBrands() async {
-    try {
-      final list = await _api.getBrands();
-      final seen = <String>{};
-      final normalized = <String>[];
-      for (final raw in list) {
-        final clean = raw.trim().toUpperCase();
-        if (clean.isNotEmpty && seen.add(clean)) {
-          normalized.add(clean);
-        }
-      }
-      normalized.sort();
-      if (mounted) {
-        setState(() {
-          _previouslyAddedBrands = normalized;
-          _loadingBrands = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _loadingBrands = false);
-      }
-    }
-  }
-
-  List<String> _matchingBrands(String rawQuery) {
-    final q = rawQuery.trim().toUpperCase();
-    if (q.isEmpty) return _previouslyAddedBrands;
-    final prefix = <String>[];
-    final partial = <String>[];
-    for (final brand in _previouslyAddedBrands) {
-      if (brand.startsWith(q)) {
-        prefix.add(brand);
-      } else if (brand.contains(q)) {
-        partial.add(brand);
-      }
-    }
-    return [...prefix, ...partial];
-  }
-
-  void _selectBrand(String brand) {
-    final upper = brand.toUpperCase();
-    setState(() {
-      _brandController.value = TextEditingValue(
-        text: upper,
-        selection: TextSelection.collapsed(offset: upper.length),
-      );
-      _hideBrandSuggestions = true;
-    });
-  }
-
-  Future<void> _quickCreateCategory() async {
-    final nameCtrl = TextEditingController();
-    bool dualSerial = false;
-
-    final created = await showDialog<Category>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text('New Category', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                autofocus: true,
-                textCapitalization: TextCapitalization.characters,
-                inputFormatters: const [UpperCaseTextFormatter()],
-                decoration: const InputDecoration(
-                  labelText: 'Category Name',
-                  hintText: 'e.g. MICROWAVE, AIR COOLER',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Dual Serial (Indoor / Outdoor)', style: TextStyle(fontSize: 13)),
-                value: dualSerial,
-                onChanged: (v) => setDialogState(() => dualSerial = v),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF3C3489),
-                foregroundColor: Colors.white,
-              ),
-              onPressed: () async {
-                final name = nameCtrl.text.trim().toUpperCase();
-                if (name.isEmpty) return;
-                try {
-                  final cat = await _api.createCategory(name: name, hasDualSerial: dualSerial);
-                  if (ctx.mounted) Navigator.pop(ctx, cat);
-                } catch (e) {
-                  if (ctx.mounted) {
-                    ScaffoldMessenger.of(ctx).showSnackBar(
-                      SnackBar(content: Text('Failed: $e'), backgroundColor: Colors.red),
-                    );
-                  }
-                }
-              },
-              child: const Text('Add Category'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (created != null && mounted) {
-      setState(() {
-        _categories.add(created);
-        _selectedCategory = created;
-      });
-    }
   }
 
   Future<void> _submit() async {
@@ -233,21 +76,12 @@ class _AddProductDialogState extends State<AddProductDialog> {
       return;
     }
 
-    if (_selectedCategory == null) {
-      setState(() => _errorMessage = 'Please select a product category.');
-      return;
-    }
-
-    final brand = _brandController.text.trim().toUpperCase();
     final model = _modelController.text.trim().toUpperCase();
-
     setState(() => _isSubmitting = true);
 
     try {
       final newProduct = await _api.createProduct(
-        brand: brand,
         model: model,
-        categoryId: _selectedCategory!.id,
         hasDualSerial: _isDualSerial,
       );
 
@@ -265,7 +99,6 @@ class _AddProductDialogState extends State<AddProductDialog> {
   @override
   Widget build(BuildContext context) {
     final isTablet = context.isTablet;
-
     final mediaQuery = MediaQuery.of(context);
     final availableHeight = mediaQuery.size.height - mediaQuery.viewInsets.bottom - (isTablet ? 48 : 24);
 
@@ -278,7 +111,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
       child: Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            maxWidth: isTablet ? 560 : 440,
+            maxWidth: isTablet ? 520 : 440,
             maxHeight: availableHeight > 260 ? availableHeight : 260,
           ),
           child: Container(
@@ -299,71 +132,71 @@ class _AddProductDialogState extends State<AddProductDialog> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Header Banner (Fixed)
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(20, 18, 16, 18),
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [Color(0xFF28235C), Color(0xFF3C3489)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: const Icon(
-                              Icons.post_add_rounded,
-                              color: Colors.white,
-                              size: 20,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Add Product Model',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'Global Logistics Master Product Catalog',
-                                  style: TextStyle(
-                                    color: Color(0xFFC7D2FE),
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.close, color: Colors.white70, size: 20),
-                            onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(),
-                          ),
-                        ],
+                  // Header Banner
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(20, 18, 16, 18),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [Color(0xFF28235C), Color(0xFF3C3489)],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
                       ),
                     ),
-
-                    // Scrollable Form Body
-                    Flexible(
-                      child: SingleChildScrollView(
-                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.all(20),
-                        child: Form(
-                          key: _formKey,
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.post_add_rounded,
+                            color: Colors.white,
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Add New Model',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Admin will assign Brand & Category from Tally',
+                                style: TextStyle(
+                                  color: Color(0xFFC7D2FE),
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+                          onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // Scrollable Form Body
+                  Flexible(
+                    child: SingleChildScrollView(
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.all(20),
+                      child: Form(
+                        key: _formKey,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             if (_errorMessage != null) ...[
                               Container(
@@ -389,262 +222,27 @@ class _AddProductDialogState extends State<AddProductDialog> {
                               ),
                             ],
 
-                            // BRAND NAME *
-                            const Text(
-                              'BRAND NAME *',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: Color(0xFF64748B),
-                                letterSpacing: 0.5,
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              margin: const EdgeInsets.only(bottom: 14),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFFBEB),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: const Color(0xFFFDE68A)),
                               ),
-                            ),
-                            const SizedBox(height: 6),
-                            TextFormField(
-                              controller: _brandController,
-                              textCapitalization: TextCapitalization.characters,
-                              inputFormatters: const [UpperCaseTextFormatter()],
-                              style: const TextStyle(fontSize: 13),
-                              onChanged: (_) {
-                                setState(() {
-                                  _hideBrandSuggestions = false;
-                                });
-                              },
-                              decoration: InputDecoration(
-                                hintText: 'e.g. VOLTAS, LG, SAMSUNG, DAIKIN',
-                                hintStyle: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
-                                filled: true,
-                                fillColor: const Color(0xFFF8FAFC),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                                suffixIcon: _brandController.text.isNotEmpty
-                                    ? IconButton(
-                                        icon: const Icon(Icons.close_rounded, size: 18, color: Color(0xFF94A3B8)),
-                                        tooltip: 'Clear brand',
-                                        onPressed: () {
-                                          setState(() {
-                                            _brandController.clear();
-                                            _hideBrandSuggestions = false;
-                                          });
-                                        },
-                                      )
-                                    : null,
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
-                                ),
-                              ),
-                              validator: (val) {
-                                if (val == null || val.trim().isEmpty) {
-                                  return 'Brand name is required';
-                                }
-                                return null;
-                              },
-                            ),
-
-                            // Dynamic recommended brands fetched from previously added products
-                            const SizedBox(height: 6),
-                            if (_loadingBrands)
-                              const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 4),
-                                child: Text('Loading brand suggestions...', style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8))),
-                              )
-                            else if (_previouslyAddedBrands.isNotEmpty)
-                              Builder(
-                                builder: (context) {
-                                  final typed = _brandController.text.trim().toUpperCase();
-                                  final matches = _matchingBrands(typed);
-                                  final showDropdown = typed.isNotEmpty &&
-                                      !_hideBrandSuggestions &&
-                                      matches.isNotEmpty &&
-                                      !(matches.length == 1 && matches.first == typed);
-
-                                  if (showDropdown) {
-                                    return Container(
-                                      constraints: const BoxConstraints(maxHeight: 165),
-                                      decoration: BoxDecoration(
-                                        color: Colors.white,
-                                        borderRadius: BorderRadius.circular(12),
-                                        border: Border.all(color: const Color(0xFFC7D2FE)),
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: Colors.black.withValues(alpha: 0.06),
-                                            blurRadius: 10,
-                                            offset: const Offset(0, 4),
-                                          ),
-                                        ],
-                                      ),
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(12),
-                                        child: ListView.separated(
-                                          shrinkWrap: true,
-                                          padding: EdgeInsets.zero,
-                                          itemCount: matches.length,
-                                          separatorBuilder: (_, _) => const Divider(height: 1, color: Color(0xFFF1F5F9)),
-                                          itemBuilder: (ctx, idx) {
-                                            final brand = matches[idx];
-                                            final isExact = brand == typed;
-                                            return InkWell(
-                                              onTap: () => _selectBrand(brand),
-                                              child: Padding(
-                                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                                                child: Row(
-                                                  children: [
-                                                    Icon(
-                                                      isExact ? Icons.check_circle_rounded : Icons.history_rounded,
-                                                      size: 15,
-                                                      color: isExact ? const Color(0xFF059669) : const Color(0xFF3C3489),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Expanded(
-                                                      child: Text(
-                                                        brand,
-                                                        style: TextStyle(
-                                                          fontSize: 12.5,
-                                                          fontWeight: isExact ? FontWeight.bold : FontWeight.w600,
-                                                          color: const Color(0xFF0F172A),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    const Text(
-                                                      'Tap to select',
-                                                      style: TextStyle(
-                                                        fontSize: 10,
-                                                        color: Color(0xFF94A3B8),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ),
-                                    );
-                                  }
-
-                                  return Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'PREVIOUSLY ADDED BRANDS:',
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: Color(0xFF94A3B8),
-                                          letterSpacing: 0.4,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      SingleChildScrollView(
-                                        scrollDirection: Axis.horizontal,
-                                        child: Row(
-                                          children: _previouslyAddedBrands.map((b) {
-                                            final isSelected = typed == b;
-                                            return Padding(
-                                              padding: const EdgeInsets.only(right: 6),
-                                              child: ActionChip(
-                                                label: Text(
-                                                  b,
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-                                                    color: isSelected ? Colors.white : const Color(0xFF334155),
-                                                  ),
-                                                ),
-                                                backgroundColor: isSelected ? const Color(0xFF3C3489) : const Color(0xFFF1F5F9),
-                                                side: BorderSide(
-                                                  color: isSelected ? const Color(0xFF3C3489) : const Color(0xFFE2E8F0),
-                                                ),
-                                                padding: const EdgeInsets.symmetric(horizontal: 4),
-                                                visualDensity: VisualDensity.compact,
-                                                onPressed: () => _selectBrand(b),
-                                              ),
-                                            );
-                                          }).toList(),
-                                        ),
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
-
-                            const SizedBox(height: 14),
-
-                            // CATEGORY * with + New Category Button
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text(
-                                  'CATEGORY *',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.bold,
-                                    color: Color(0xFF64748B),
-                                    letterSpacing: 0.5,
-                                  ),
-                                ),
-                                InkWell(
-                                  onTap: _quickCreateCategory,
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: const Padding(
-                                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(Icons.add, size: 13, color: Color(0xFF3C3489)),
-                                        SizedBox(width: 2),
-                                        Text(
-                                          'New Category',
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.bold,
-                                            color: Color(0xFF3C3489),
-                                          ),
-                                        ),
-                                      ],
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.info_outline_rounded, size: 16, color: Color(0xFFD97706)),
+                                  SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Only Model Number & Unit Type are needed here. Brand and Category are linked automatically when Admin verifies from Tally.',
+                                      style: TextStyle(fontSize: 11.5, color: Color(0xFF92400E)),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            if (_loadingCategories)
-                              const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 8),
-                                child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))),
-                              )
-                            else
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 14),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFF8FAFC),
-                                  borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                                ),
-                                child: DropdownButtonHideUnderline(
-                                  child: DropdownButton<Category>(
-                                    value: _selectedCategory,
-                                    isExpanded: true,
-                                    hint: const Text('Select Category', style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8))),
-                                    items: _categories.map((c) {
-                                      return DropdownMenuItem<Category>(
-                                        value: c,
-                                        child: Text(
-                                          c.hasDualSerial ? '${c.name} (Dual Unit)' : c.name,
-                                          style: const TextStyle(fontSize: 13, color: Color(0xFF0F172A)),
-                                        ),
-                                      );
-                                    }).toList(),
-                                    onChanged: (cat) => setState(() => _selectedCategory = cat),
-                                  ),
-                                ),
+                                ],
                               ),
-
-                            const SizedBox(height: 14),
+                            ),
 
                             // MODEL NUMBER *
                             const Text(
@@ -685,7 +283,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
                               },
                             ),
 
-                            const SizedBox(height: 14),
+                            const SizedBox(height: 16),
 
                             // UNIT TYPE * (Mandatory Single vs Dual)
                             const Text(
@@ -734,7 +332,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
                     ),
                   ),
 
-                  // Action Buttons Footer (Pinned at bottom, ALWAYS VISIBLE ABOVE KEYBOARD!)
+                  // Action Buttons Footer
                   Container(
                     padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
                     decoration: const BoxDecoration(

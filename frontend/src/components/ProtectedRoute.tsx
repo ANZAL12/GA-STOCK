@@ -2,6 +2,7 @@ import React from "react";
 import { Navigate, Outlet } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { Navbar } from "./Navbar";
+import { PendingInwardReminder } from "./PendingInwardReminder";
 
 interface Props {
   requireAdmin?: boolean;
@@ -29,6 +30,7 @@ export const ProtectedLayout: React.FC<Props> = ({ requireAdmin = false }) => {
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC]">
       <Navbar />
+      <PendingInwardReminder />
       <main className="flex-1 w-full max-w-[1720px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <Outlet />
       </main>

@@ -140,7 +140,36 @@ export interface NeedsAttentionPills {
   damaged_units: number;
   under_repair_units: number;
   pending_devices: number;
+  pending_inward_verifications?: number;
   all_clear: boolean;
+}
+
+export interface InwardBatchItem {
+  id: string;
+  product_id: string;
+  product_name: string;
+  brand: string;
+  model: string;
+  inward_type: "stock_in" | "return" | "damaged" | string;
+  invoice_reference?: string | null;
+  transaction_date: string;
+  quantity: number;
+  received_by_user_id: string;
+  received_by_name: string;
+  device_id?: string | null;
+  device_label?: string | null;
+  remarks?: string | null;
+  created_at: string;
+  serials: string[];
+  unit_types?: Record<string, string> | null;
+  verification_status: string;
+  verified_by_user_id?: string | null;
+  verified_at?: string | null;
+  rejection_reason?: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
+  has_dual_serial?: boolean | null;
+  product_source?: string | null;
 }
 
 export interface OverviewSummary {

@@ -16,6 +16,7 @@ import '../services/sound_service.dart';
 import 'print_bill_screen.dart';
 import '../services/session_recovery_service.dart';
 import '../widgets/flush_lag_button.dart';
+import '../widgets/search_matcher.dart';
 
 class QuickScanItem {
   int sequenceNumber;
@@ -605,12 +606,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
             }
           }
 
-          final filtered = _products.where((p) {
-            final q = search.toLowerCase();
-            return p.name.toLowerCase().contains(q) ||
-                p.brand.toLowerCase().contains(q) ||
-                p.model.toLowerCase().contains(q);
-          }).toList();
+          final filtered = _products.where((p) => matchesProductSearch(p, search)).toList();
 
           return Container(
             height: MediaQuery.of(context).size.height * 0.85,
@@ -1569,10 +1565,7 @@ class _QuickDispatchScreenState extends State<QuickDispatchScreen> {
   Widget _buildShopSelector() {
     if (_loadingShops) return const Center(child: CircularProgressIndicator());
 
-    final filtered = _shops.where((s) {
-      final q = _shopSearch.toLowerCase();
-      return s.name.toLowerCase().contains(q) || s.city.toLowerCase().contains(q);
-    }).toList();
+    final filtered = _shops.where((s) => matchesShopSearch(s, _shopSearch)).toList();
 
     return Padding(
       padding: EdgeInsets.all(context.isTablet ? 24 : 16),

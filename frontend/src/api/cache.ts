@@ -191,6 +191,14 @@ class ApiCache {
         this.invalidate("/tally/status");
         break;
 
+      case "inward_pending":
+      case "inward_verified":
+        this.invalidate("/inward");
+        this.invalidate("/reports");
+        this.invalidate("/products");
+        this.invalidate("/serials");
+        break;
+
       default:
         if (event.includes("stock") || event.includes("product")) {
           this.invalidate("/products");

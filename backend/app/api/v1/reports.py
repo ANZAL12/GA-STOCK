@@ -93,9 +93,12 @@ async def get_overview(
     damaged_count = sn_row[2] if sn_row else 0
     repair_count = sn_row[3] if sn_row else 0
 
-    # 2. Inward today
+    # 2. Inward today (only verified inward batches count toward confirmed stock)
     res_in_today = await db.execute(
-        select(func.coalesce(func.sum(InwardBatch.quantity), 0)).where(InwardBatch.transaction_date == today)
+        select(func.coalesce(func.sum(InwardBatch.quantity), 0)).where(
+            InwardBatch.transaction_date == today,
+            InwardBatch.verification_status == "verified",
+        )
     )
     inward_today = res_in_today.scalar() or 0
 
@@ -133,7 +136,20 @@ async def get_overview(
     res_dev = await db.execute(select(func.count(Device.id)).where(Device.is_active == False))
     pending_devices = res_dev.scalar() or 0
 
-    all_clear = (oos_count == 0 and flagged_count == 0 and damaged_count == 0 and repair_count == 0 and pending_devices == 0)
+    # 7. Pending mobile inward verifications awaiting admin approval
+    res_pending_inw = await db.execute(
+        select(func.count(InwardBatch.id)).where(InwardBatch.verification_status == "pending")
+    )
+    pending_inward_verifications = res_pending_inw.scalar() or 0
+
+    all_clear = (
+        oos_count == 0
+        and flagged_count == 0
+        and damaged_count == 0
+        and repair_count == 0
+        and pending_devices == 0
+        and pending_inward_verifications == 0
+    )
 
     pills = NeedsAttentionPills(
         out_of_stock_models=oos_count,
@@ -141,6 +157,7 @@ async def get_overview(
         damaged_units=damaged_count,
         under_repair_units=repair_count,
         pending_devices=pending_devices,
+        pending_inward_verifications=pending_inward_verifications,
         all_clear=all_clear,
     )
 
@@ -662,6 +679,7 @@ async def get_today_inward_serials_report(
         .join(Category, Product.category_id == Category.id)
         .join(User, InwardBatch.received_by_user_id == User.id)
         .where(
+            InwardBatch.verification_status == "verified",
             or_(
                 InwardBatch.transaction_date.between(target_date_from, target_date_to),
                 func.date(func.timezone("Asia/Kolkata", InwardBatch.created_at)).between(target_date_from, target_date_to),

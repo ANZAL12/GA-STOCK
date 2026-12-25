@@ -5,6 +5,7 @@ import '../widgets/responsive_utils.dart';
 import '../widgets/top_toast.dart';
 import '../widgets/uppercase_formatter.dart';
 import '../widgets/office_pc_confirm_dialog.dart';
+import '../widgets/search_matcher.dart';
 import 'godown_report_preview_screen.dart';
 
 class GodownReportPrintScreen extends StatefulWidget {
@@ -669,15 +670,10 @@ class _GodownReportPrintScreenState extends State<GodownReportPrintScreen> {
 
   // ── SEARCHABLE MODEL FILTER ───────────────────────────────────────────────
   Widget _buildSearchableModelFilter(bool isTablet) {
-    final query = _modelSearchQuery.trim().toLowerCase();
+    final query = _modelSearchQuery.trim();
     final matching = query.isEmpty
         ? <Product>[]
-        : _products.where((p) {
-            final brand = p.brand.toLowerCase();
-            final model = p.model.toLowerCase();
-            final name = p.name.toLowerCase();
-            return brand.contains(query) || model.contains(query) || name.contains(query);
-          }).toList();
+        : _products.where((p) => matchesProductSearch(p, query)).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

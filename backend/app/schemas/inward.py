@@ -94,12 +94,44 @@ class InwardBatchResponse(BaseModel):
     received_by_user_id: uuid.UUID
     received_by_name: str
     device_id: Optional[uuid.UUID] = None
+    device_label: Optional[str] = None
     remarks: Optional[str] = None
     created_at: datetime
     serials: list[str] = []
+    unit_types: Optional[dict[str, str]] = None
+    verification_status: str = "verified"
+    verified_by_user_id: Optional[uuid.UUID] = None
+    verified_at: Optional[datetime] = None
+    rejection_reason: Optional[str] = None
+    category_id: Optional[uuid.UUID] = None
+    category_name: Optional[str] = None
+    has_dual_serial: Optional[bool] = None
+    product_source: Optional[str] = None
 
 
 class InwardMultiBatchResponse(BaseModel):
     batches: list[InwardBatchResponse] = []
     total_units: int
     invoice_reference: Optional[str] = None
+    verification_status: str = "verified"
+    pending_verification: bool = False
+
+
+class PendingInwardSerialItem(BaseModel):
+    serial_number: str = Field(..., min_length=1, max_length=100)
+    unit_type: Optional[str] = None
+
+
+class PendingInwardBatchUpdate(BaseModel):
+    product_id: Optional[uuid.UUID] = None
+    inward_type: Optional[str] = None
+    invoice_reference: Optional[str] = Field(None, max_length=100)
+    remarks: Optional[str] = None
+    has_dual_serial: Optional[bool] = None
+    brand: Optional[str] = Field(None, max_length=100)
+    model: Optional[str] = Field(None, max_length=150)
+    serials: Optional[list[PendingInwardSerialItem]] = None
+
+
+class InwardRejectRequest(BaseModel):
+    reason: Optional[str] = None

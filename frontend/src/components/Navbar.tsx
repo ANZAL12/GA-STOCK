@@ -16,6 +16,7 @@ import {
   DatabaseBackup,
   Menu,
   X,
+  ClipboardCheck,
 } from "lucide-react";
 
 import logoImg from "../assets/GLOBAL2.png";
@@ -37,6 +38,7 @@ export const Navbar: React.FC = () => {
     { label: "Shops", path: "/shops", icon: Store },
     { label: "Bills", path: "/bills", icon: Receipt },
     { label: "Reports", path: "/reports", icon: FileText },
+    ...(isAdmin ? [{ label: "Verify Inward", path: "/inward-verify", icon: ClipboardCheck }] : []),
     ...(isAdmin ? [{ label: "Import Serials", path: "/import-serials", icon: FileSpreadsheet }] : []),
     ...(isAdmin ? [{ label: "Users", path: "/users", icon: Users }] : []),
     ...(isAdmin ? [{ label: "Devices", path: "/devices", icon: Smartphone }] : []),

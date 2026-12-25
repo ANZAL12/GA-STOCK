@@ -14,6 +14,8 @@ import '../widgets/scanner_widget.dart';
 import '../widgets/top_toast.dart';
 import '../widgets/offline_banner.dart';
 import '../widgets/uppercase_formatter.dart';
+import '../widgets/add_product_dialog.dart';
+import '../widgets/search_matcher.dart';
 import '../services/sound_service.dart';
 import '../services/session_recovery_service.dart';
 import '../widgets/flush_lag_button.dart';
@@ -856,13 +858,7 @@ class _InwardScreenState extends State<InwardScreen> {
                       }
                     }
 
-                    final filtered = _products.where((p) {
-                      final q = filter.toLowerCase();
-                      return p.name.toLowerCase().contains(q) ||
-                          p.brand.toLowerCase().contains(q) ||
-                          p.model.toLowerCase().contains(q) ||
-                          (p.sku?.toLowerCase().contains(q) ?? false);
-                    }).toList();
+                    final filtered = _products.where((p) => matchesProductSearch(p, filter)).toList();
 
                     return Padding(
                       padding: const EdgeInsets.all(20),
@@ -971,64 +967,170 @@ class _InwardScreenState extends State<InwardScreen> {
                                 });
                               }
                             },
+                            onSubmitted: (val) async {
+                              if (filtered.isEmpty && val.trim().isNotEmpty) {
+                                final created = await showAddProductDialog(
+                                  context,
+                                  initialModel: val.trim().toUpperCase(),
+                                );
+                                if (created != null && mounted) {
+                                  setState(() {
+                                    if (!_products.any((p) => p.id == created.id)) {
+                                      _products.insert(0, created);
+                                    }
+                                  });
+                                  dialogWsSub?.cancel();
+                                  debounceTimer?.cancel();
+                                  if (ctx.mounted) Navigator.pop(ctx, created);
+                                }
+                              }
+                            },
                           ),
                           const SizedBox(height: 10),
                           ConstrainedBox(
                             constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.38),
                             child: filtered.isEmpty
-                                ? Center(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(16),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Text('No models match your search locally.', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13)),
-                                          const SizedBox(height: 8),
-                                          Row(
-                                            mainAxisAlignment: MainAxisAlignment.center,
-                                            children: [
-                                              ElevatedButton.icon(
-                                                style: ElevatedButton.styleFrom(
-                                                  backgroundColor: const Color(0xFF4F46E5),
-                                                  foregroundColor: Colors.white,
-                                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                                ),
-                                                icon: isSyncing
-                                                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                                                    : const Icon(Icons.cloud_sync_outlined, size: 16),
-                                                label: Text(isSyncing ? 'Syncing...' : 'Sync Models from Tally'),
-                                                onPressed: isSyncing ? null : () => syncFreshModels(query: filter),
+                                ? SingleChildScrollView(
+                                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                                    child: Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(16),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              filter.trim().isNotEmpty
+                                                  ? 'Add "${filter.trim().toUpperCase()}" as a New Product Model'
+                                                  : 'Add a New Product Model',
+                                              style: const TextStyle(
+                                                color: Color(0xFF0F172A),
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.bold,
                                               ),
-                                            ],
-                                          ),
-                                        ],
+                                              textAlign: TextAlign.center,
+                                            ),
+                                            const SizedBox(height: 6),
+                                            const Text(
+                                              'Flagged as NEW for Admin review until added in Tally.',
+                                              style: TextStyle(color: Color(0xFF64748B), fontSize: 11),
+                                              textAlign: TextAlign.center,
+                                            ),
+                                            const SizedBox(height: 12),
+                                            Wrap(
+                                              spacing: 8,
+                                              runSpacing: 8,
+                                              alignment: WrapAlignment.center,
+                                              children: [
+                                                ElevatedButton.icon(
+                                                  style: ElevatedButton.styleFrom(
+                                                    backgroundColor: const Color(0xFF0F766E),
+                                                    foregroundColor: Colors.white,
+                                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                                  ),
+                                                  icon: const Icon(Icons.add_circle_outline, size: 16),
+                                                  label: const Text('Add Product Model'),
+                                                  onPressed: () async {
+                                                    final created = await showAddProductDialog(
+                                                      context,
+                                                      initialModel: filter.trim().isNotEmpty ? filter.trim().toUpperCase() : null,
+                                                    );
+                                                    if (created != null && mounted) {
+                                                      setState(() {
+                                                        if (!_products.any((p) => p.id == created.id)) {
+                                                          _products.insert(0, created);
+                                                        }
+                                                      });
+                                                      dialogWsSub?.cancel();
+                                                      debounceTimer?.cancel();
+                                                      if (ctx.mounted) Navigator.pop(ctx, created);
+                                                    }
+                                                  },
+                                                ),
+                                                OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor: const Color(0xFF4F46E5),
+                                                    side: const BorderSide(color: Color(0xFFC7D2FE)),
+                                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                                  ),
+                                                  icon: isSyncing
+                                                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                                                      : const Icon(Icons.cloud_sync_outlined, size: 16),
+                                                  label: Text(isSyncing ? 'Syncing...' : 'Sync from Tally'),
+                                                  onPressed: isSyncing ? null : () => syncFreshModels(query: filter),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   )
-                                : ListView.separated(
-                                    shrinkWrap: true,
-                                    itemCount: filtered.length,
-                                    separatorBuilder: (_, index) => const Divider(height: 1, color: Color(0xFFF1F5F9)),
-                                    itemBuilder: (c, idx) {
-                                      final p = filtered[idx];
-                                      return ListTile(
-                                        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                        title: Text(
-                                          p.name,
-                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                : Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (filter.trim().isNotEmpty)
+                                        Container(
+                                          width: double.infinity,
+                                          margin: const EdgeInsets.only(bottom: 6),
+                                          child: OutlinedButton.icon(
+                                            style: OutlinedButton.styleFrom(
+                                              foregroundColor: const Color(0xFF0F766E),
+                                              side: const BorderSide(color: Color(0xFF99F6E4)),
+                                              backgroundColor: const Color(0xFFF0FDFA),
+                                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                            ),
+                                            icon: const Icon(Icons.add_circle_outline, size: 16),
+                                            label: Text(
+                                              'Not listed? Add "${filter.trim().toUpperCase()}" as New Model',
+                                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                            onPressed: () async {
+                                              final created = await showAddProductDialog(
+                                                context,
+                                                initialModel: filter.trim().toUpperCase(),
+                                              );
+                                              if (created != null && mounted) {
+                                                setState(() {
+                                                  if (!_products.any((p) => p.id == created.id)) {
+                                                    _products.insert(0, created);
+                                                  }
+                                                });
+                                                dialogWsSub?.cancel();
+                                                debounceTimer?.cancel();
+                                                if (ctx.mounted) Navigator.pop(ctx, created);
+                                              }
+                                            },
+                                          ),
                                         ),
-                                        subtitle: Text(
-                                          '${p.brand} • ${p.model}',
-                                          style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                      Flexible(
+                                        child: ListView.separated(
+                                          shrinkWrap: true,
+                                          itemCount: filtered.length,
+                                          separatorBuilder: (_, index) => const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                                          itemBuilder: (c, idx) {
+                                            final p = filtered[idx];
+                                            return ListTile(
+                                              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                              title: Text(
+                                                p.name,
+                                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                              ),
+                                              subtitle: Text(
+                                                '${p.brand} • ${p.model}',
+                                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                              ),
+                                              trailing: const Icon(Icons.chevron_right, size: 18, color: Color(0xFF94A3B8)),
+                                              onTap: () {
+                                                dialogWsSub?.cancel();
+                                                debounceTimer?.cancel();
+                                                Navigator.pop(ctx, p);
+                                              },
+                                            );
+                                          },
                                         ),
-                                        trailing: const Icon(Icons.chevron_right, size: 18, color: Color(0xFF94A3B8)),
-                                        onTap: () {
-                                          dialogWsSub?.cancel();
-                                          debounceTimer?.cancel();
-                                          Navigator.pop(ctx, p);
-                                        },
-                                      );
-                                    },
+                                      ),
+                                    ],
                                   ),
                           ),
                           const SizedBox(height: 14),
@@ -1673,16 +1775,23 @@ class _InwardScreenState extends State<InwardScreen> {
       setState(() => _submitting = false);
 
       final totalUnits = result['total_units'] ?? _scannedItems.length;
-      final String successTitle = _inwardType == 'damaged'
-          ? 'Damaged Units Recorded!'
-          : _inwardType == 'return'
-              ? 'Return Processed!'
-              : 'Inward Recorded!';
-      final String successMsg = _inwardType == 'damaged'
-          ? 'Successfully marked $totalUnits unit(s) as Damaged stock.'
-          : _inwardType == 'return'
-              ? 'Successfully processed $totalUnits returned unit(s). They are restored to godown stock.'
-              : 'Successfully registered $totalUnits unit(s) into godown inventory.';
+      final isPendingVerification =
+          result['pending_verification'] == true ||
+          result['verification_status']?.toString() == 'pending';
+      final String successTitle = isPendingVerification
+          ? 'Submitted for Verification!'
+          : _inwardType == 'damaged'
+              ? 'Damaged Units Recorded!'
+              : _inwardType == 'return'
+                  ? 'Return Processed!'
+                  : 'Inward Recorded!';
+      final String successMsg = isPendingVerification
+          ? '$totalUnits unit(s) submitted from mobile for Admin verification. Godown stock will update once Admin verifies it.'
+          : _inwardType == 'damaged'
+              ? 'Successfully marked $totalUnits unit(s) as Damaged stock.'
+              : _inwardType == 'return'
+                  ? 'Successfully processed $totalUnits returned unit(s). They are restored to godown stock.'
+                  : 'Successfully registered $totalUnits unit(s) into godown inventory.';
 
       await showDialog(
         context: context,
@@ -2219,13 +2328,7 @@ class _InwardScreenState extends State<InwardScreen> {
       return const Center(child: CircularProgressIndicator());
     }
 
-    final filtered = _products.where((p) {
-      final q = _productSearch.toLowerCase();
-      return p.name.toLowerCase().contains(q) ||
-          p.brand.toLowerCase().contains(q) ||
-          p.model.toLowerCase().contains(q) ||
-          (p.sku?.toLowerCase().contains(q) ?? false);
-    }).toList();
+    final filtered = _products.where((p) => matchesProductSearch(p, _productSearch)).toList();
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -2309,59 +2412,202 @@ class _InwardScreenState extends State<InwardScreen> {
                     ),
                   ),
                   onChanged: (val) => setState(() => _productSearch = val),
+                  onSubmitted: (val) async {
+                    final q = val.trim();
+                    if (q.isEmpty) return;
+                    final hasMatch = _products.any((p) => matchesProductSearch(p, q));
+                    if (!hasMatch) {
+                      final created = await showAddProductDialog(
+                        context,
+                        initialModel: q.toUpperCase(),
+                      );
+                      if (created != null && mounted) {
+                        setState(() {
+                          if (!_products.any((p) => p.id == created.id)) {
+                            _products.insert(0, created);
+                          }
+                        });
+                        _onModelSelectedForStockIn(created);
+                      }
+                    }
+                  },
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          if (_productSearch.trim().isNotEmpty && filtered.isNotEmpty)
+            Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: Material(
+                color: const Color(0xFFF0FDFA),
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  onTap: () async {
+                    final typedModel = _productSearch.trim().toUpperCase();
+                    final created = await showAddProductDialog(
+                      context,
+                      initialModel: typedModel,
+                    );
+                    if (created != null && mounted) {
+                      setState(() {
+                        if (!_products.any((p) => p.id == created.id)) {
+                          _products.insert(0, created);
+                        }
+                      });
+                      _onModelSelectedForStockIn(created);
+                    }
+                  },
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFF99F6E4)),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0F766E),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Icon(Icons.add, size: 16, color: Colors.white),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Add "${_productSearch.trim().toUpperCase()}" as New Model',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: Color(0xFF115E59),
+                                ),
+                              ),
+                              const Text(
+                                'Not in Tally yet? Create now & Admin will verify later',
+                                style: TextStyle(fontSize: 11, color: Color(0xFF0F766E)),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: Color(0xFF0F766E)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           Expanded(
             child: filtered.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.inventory_2_outlined, size: 48, color: Colors.grey.shade400),
-                          const SizedBox(height: 12),
-                          Text(
-                            _productSearch.isEmpty
-                                ? 'No product models found'
-                                : 'No models matching "$_productSearch"',
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF1E293B)),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 6),
-                          const Text(
-                            'Models are synced directly from TallyPrime. Tap to refresh catalog.',
-                            style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 16),
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFF4F46E5),
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                ? SingleChildScrollView(
+                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(color: const Color(0xFF99F6E4), width: 1.5),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.04),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
                             ),
-                            icon: const Icon(Icons.sync_rounded, size: 18),
-                            label: const Text(
-                              'Refresh Catalog',
-                              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                          ],
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF0FDFA),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: const Icon(Icons.add_box_outlined, size: 28, color: Color(0xFF0F766E)),
                             ),
-                            onPressed: () async {
-                              await _loadProducts(forceRefresh: true);
-                              if (mounted) {
-                                TopToast.show(
-                                  context,
-                                  message: 'Product catalog refreshed from server.',
-                                  icon: Icons.check_circle_rounded,
-                                );
-                              }
-                            },
-                          ),
-                        ],
+                            const SizedBox(height: 10),
+                            Text(
+                              _productSearch.trim().isEmpty
+                                  ? 'Add New Product Model'
+                                  : 'Add "${_productSearch.trim().toUpperCase()}" as New Model',
+                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF0F172A)),
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: 6),
+                            const Text(
+                              'Model not in Tally or website yet? Add it here so staff can inward now — Admin will see it separately under New Models.',
+                              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: 14),
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF0F766E),
+                                  foregroundColor: Colors.white,
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                                ),
+                                icon: const Icon(Icons.add_circle_outline, size: 18),
+                                label: Text(
+                                  _productSearch.trim().isNotEmpty
+                                      ? 'Add Product Model (${_productSearch.trim().toUpperCase()})'
+                                      : 'Add Product Model',
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                ),
+                                onPressed: () async {
+                                  final created = await showAddProductDialog(
+                                    context,
+                                    initialModel: _productSearch.trim().isNotEmpty
+                                        ? _productSearch.trim().toUpperCase()
+                                        : null,
+                                  );
+                                  if (created != null && mounted) {
+                                    setState(() {
+                                      if (!_products.any((p) => p.id == created.id)) {
+                                        _products.insert(0, created);
+                                      }
+                                    });
+                                    _onModelSelectedForStockIn(created);
+                                  }
+                                },
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFF4F46E5),
+                                side: const BorderSide(color: Color(0xFFC7D2FE)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                              ),
+                              icon: const Icon(Icons.sync_rounded, size: 16),
+                              label: const Text(
+                                'Refresh Catalog from Server',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                              ),
+                              onPressed: () async {
+                                await _loadProducts(forceRefresh: true);
+                                if (mounted) {
+                                  TopToast.show(
+                                    context,
+                                    message: 'Product catalog refreshed from server.',
+                                    icon: Icons.check_circle_rounded,
+                                  );
+                                }
+                              },
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   )
