@@ -419,6 +419,17 @@ class TallyXmlBuilder:
             filters.append("<FILTER>AlterFilt</FILTER>")
             formulae.append(f'<SYSTEM TYPE="Formulae" NAME="AlterFilt">$AlterID &gt; {alter_id}</SYSTEM>')
 
+        # Filter strictly by date right after AlterFilt so Tally discards out-of-range dates
+        # BEFORE running slower sales/e-invoice UDF checks across historical vouchers.
+        if from_date:
+            tdl_from = format_date_for_tdl(from_date)
+            filters.append("<FILTER>FromDateFilt</FILTER>")
+            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="FromDateFilt">$Date &gt;= $$Date:\'{tdl_from}\'</SYSTEM>')
+        if to_date:
+            tdl_to = format_date_for_tdl(to_date)
+            filters.append("<FILTER>ToDateFilt</FILTER>")
+            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="ToDateFilt">$Date &lt;= $$Date:\'{tdl_to}\'</SYSTEM>')
+
         # Filter strictly for Sales invoices (or cancelled sales vouchers)
         filters.append("<FILTER>InvFilt</FILTER>")
         formulae.append('<SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>')
@@ -429,17 +440,6 @@ class TallyXmlBuilder:
             formulae.append(
                 '<SYSTEM TYPE="Formulae" NAME="EInvFilt">((NOT $$IsEmpty:$IRN OR NOT $$IsEmpty:$IRNAckNo) AND NOT $IRNCancelled) OR $IsCancelled</SYSTEM>'
             )
-
-        # Always apply date filters when provided (even when alter_id > 0) so
-        # edited historical vouchers do not leak into current-day bill sync.
-        if from_date:
-            tdl_from = format_date_for_tdl(from_date)
-            filters.append("<FILTER>FromDateFilt</FILTER>")
-            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="FromDateFilt">$Date &gt;= $$Date:\'{tdl_from}\'</SYSTEM>')
-        if to_date:
-            tdl_to = format_date_for_tdl(to_date)
-            filters.append("<FILTER>ToDateFilt</FILTER>")
-            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="ToDateFilt">$Date &lt;= $$Date:\'{tdl_to}\'</SYSTEM>')
 
         filter_tags_str = "\n            ".join(filters)
         formulae_tags_str = "\n          ".join(formulae)
@@ -453,7 +453,7 @@ class TallyXmlBuilder:
         sv_block = "<STATICVARIABLES>\n        " + "\n        ".join(sv_parts) + "\n      </STATICVARIABLES>" if sv_parts else ""
 
         # Strictly non-financial inventory fields only.
-        # DO NOT fetch ALLINVENTORYENTRIES.* or INVENTORYENTRIES.* wildcards, which force Tally Prime
+        # DO NOT fetch ALLINVENTORYENTRIES.* or BATCHALLOCATIONS.* wildcards, which force Tally Prime
         # to calculate internal rates, taxes, discounts, standard cost, ledger totals, etc., causing desktop lag.
         fetch_fields = (
             "VOUCHERNUMBER, VOUCHERTYPENAME, DATE, PARTYNAME, PARTYLEDGERNAME, ALTERID, MASTERID, GUID, "
@@ -463,11 +463,15 @@ class TallyXmlBuilder:
             "ALLINVENTORYENTRIES.STOCKITEMNAME, ALLINVENTORYENTRIES.STOCKITEMID, ALLINVENTORYENTRIES.PARTNO, "
             "ALLINVENTORYENTRIES.ACTUALQTY, ALLINVENTORYENTRIES.BILLEDQTY, ALLINVENTORYENTRIES.UNIT, "
             "ALLINVENTORYENTRIES.PARENT, ALLINVENTORYENTRIES.STOCKGROUP, ALLINVENTORYENTRIES.GODOWNNAME, "
-            "ALLINVENTORYENTRIES.BATCHALLOCATIONS.LIST, ALLINVENTORYENTRIES.BATCHALLOCATIONS.*, "
+            "ALLINVENTORYENTRIES.BATCHALLOCATIONS.LIST, "
+            "ALLINVENTORYENTRIES.BATCHALLOCATIONS.GODOWNNAME, ALLINVENTORYENTRIES.BATCHALLOCATIONS.BATCHNAME, "
+            "ALLINVENTORYENTRIES.BATCHALLOCATIONS.ACTUALQTY, ALLINVENTORYENTRIES.BATCHALLOCATIONS.BILLEDQTY, "
             "INVENTORYENTRIES.STOCKITEMNAME, INVENTORYENTRIES.STOCKITEMID, INVENTORYENTRIES.PARTNO, "
             "INVENTORYENTRIES.ACTUALQTY, INVENTORYENTRIES.BILLEDQTY, INVENTORYENTRIES.UNIT, "
             "INVENTORYENTRIES.PARENT, INVENTORYENTRIES.STOCKGROUP, INVENTORYENTRIES.GODOWNNAME, "
-            "INVENTORYENTRIES.BATCHALLOCATIONS.LIST, INVENTORYENTRIES.BATCHALLOCATIONS.*"
+            "INVENTORYENTRIES.BATCHALLOCATIONS.LIST, "
+            "INVENTORYENTRIES.BATCHALLOCATIONS.GODOWNNAME, INVENTORYENTRIES.BATCHALLOCATIONS.BATCHNAME, "
+            "INVENTORYENTRIES.BATCHALLOCATIONS.ACTUALQTY, INVENTORYENTRIES.BATCHALLOCATIONS.BILLEDQTY"
         )
 
         return f"""<ENVELOPE>
@@ -495,10 +499,30 @@ class TallyXmlBuilder:
 </ENVELOPE>"""
 
     @staticmethod
-    def build_max_alter_id_request(company_name: Optional[str] = None) -> str:
-        """Lightweight TDL request fetching only ALTERID values to seed incremental baseline."""
+    def build_max_alter_id_request(
+        company_name: Optional[str] = None,
+        from_date: Optional[date] = None,
+    ) -> str:
+        """Lightweight TDL request fetching recent ALTERID values to seed incremental baseline without scanning full FY."""
+        sv_parts = []
         sv_company = _clean_sv_company(company_name)
-        sv_block = f"<STATICVARIABLES>\n        {sv_company}\n      </STATICVARIABLES>" if sv_company else ""
+        if sv_company:
+            sv_parts.append(sv_company)
+        if from_date:
+            sv_parts.append(f"<SVFROMDATE>{from_date.strftime('%Y%m%d')}</SVFROMDATE>")
+        sv_block = "<STATICVARIABLES>\n        " + "\n        ".join(sv_parts) + "\n      </STATICVARIABLES>" if sv_parts else ""
+
+        filters = []
+        formulae = []
+        if from_date:
+            tdl_from = format_date_for_tdl(from_date)
+            filters.append("<FILTER>FromDateFilt</FILTER>")
+            formulae.append(f'<SYSTEM TYPE="Formulae" NAME="FromDateFilt">$Date &gt;= $$Date:\'{tdl_from}\'</SYSTEM>')
+        filters.append("<FILTER>InvFilt</FILTER>")
+        formulae.append('<SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>')
+        filter_tags_str = "\n            ".join(filters)
+        formulae_tags_str = "\n          ".join(formulae)
+
         return f"""<ENVELOPE>
   <HEADER>
     <VERSION>1</VERSION>
@@ -514,9 +538,9 @@ class TallyXmlBuilder:
           <COLLECTION NAME="MaxAlterIdCollection" ISINITIALIZE="Yes">
             <TYPE>Voucher</TYPE>
             <FETCH>ALTERID</FETCH>
-            <FILTER>InvFilt</FILTER>
+            {filter_tags_str}
           </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="InvFilt">$$IsSales:$VoucherTypeName AND ($IsInvoice OR $IsCancelled)</SYSTEM>
+          {formulae_tags_str}
         </TDLMESSAGE>
       </TDL>
     </DESC>
@@ -1260,7 +1284,85 @@ class TallySyncService:
     _PROBE_CACHE_TTL_SEC: float = 60.0
     _EMPTY_COMPANY_PROBE_TTL_SEC: float = 60.0
     _ENDPOINT_ERROR_COOLDOWN_SEC: float = 30.0
+    _TIMEOUT_COOLDOWN_SEC: float = 180.0
     _FULL_ALTER_SWEEP_SEC: float = 120.0
+    _skipped_archived_logged: set[str] = set()
+
+    @staticmethod
+    def _indian_fy_end_year(dt: date) -> int:
+        """Indian Financial Year runs Apr 1 (year Y) to Mar 31 (year Y+1)."""
+        return dt.year + 1 if dt.month >= 4 else dt.year
+
+    @staticmethod
+    def _extract_fy_end_year(name: str) -> Optional[int]:
+        """Extract ending calendar year from FY suffixes like '2024-25' or '2025-2026'."""
+        m = re.search(r"(?:^|\D)(20\d{2})\s*[-/]\s*(\d{2,4})(?:\D|$)", name or "")
+        if not m:
+            return None
+        start_yr = int(m.group(1))
+        end_part = m.group(2)
+        end_yr = int(end_part) if len(end_part) == 4 else (start_yr // 100) * 100 + int(end_part)
+        return end_yr
+
+    @classmethod
+    def _company_fy_end_year(
+        cls,
+        comp_name: str,
+        comp_meta: Optional[Dict[str, Any]] = None,
+    ) -> Optional[int]:
+        """Determine Indian FY ending year (Apr 1 - Mar 31) from Tally dates or company name."""
+        if comp_meta:
+            for field in ("ending_at", "starting_from"):
+                raw_val = comp_meta.get(field)
+                if raw_val:
+                    try:
+                        return cls._indian_fy_end_year(parse_tally_date(raw_val))
+                    except Exception:
+                        pass
+        return cls._extract_fy_end_year(comp_name)
+
+    @classmethod
+    def _is_archived_old_company(
+        cls,
+        base_url: str,
+        comp_name: str,
+        ep_companies: List[Dict[str, Any]],
+    ) -> bool:
+        """
+        Detect newly opened archived FY companies (e.g. 'GLOBAL AGENCIES - 2024-25' opened just
+        to inspect past accounts) so background 8s polling never freezes TallyPrime on them.
+        Uses Indian Financial Year (April 1 to next year March 31).
+        Already-tracked companies in _endpoint_alter_ids are never skipped.
+        """
+        alter_key = f"{base_url}|{comp_name}"
+        if alter_key in cls._endpoint_alter_ids or f"stockitem|{alter_key}" in cls._endpoint_alter_ids:
+            return False
+
+        comp_meta = next((c for c in ep_companies if (c.get("name") or "").strip() == comp_name), None)
+        comp_end_yr = cls._company_fy_end_year(comp_name, comp_meta)
+        if comp_end_yr is None:
+            return False
+
+        known_years: List[int] = []
+        for k in cls._endpoint_alter_ids.keys():
+            parts = k.split("|")
+            if parts:
+                fy_yr = cls._extract_fy_end_year(parts[-1])
+                if fy_yr:
+                    known_years.append(fy_yr)
+
+        for c in ep_companies:
+            c_yr = cls._company_fy_end_year(c.get("name") or "", c)
+            if c_yr:
+                known_years.append(c_yr)
+
+        current_fy_end = cls._indian_fy_end_year(date.today())
+        max_known_yr = max(known_years) if known_years else None
+        if comp_end_yr < (current_fy_end - 1):
+            return True
+        if max_known_yr is not None and comp_end_yr < max_known_yr:
+            return True
+        return False
 
     @staticmethod
     def _extract_open_company_names(ep_companies: List[Dict[str, Any]]) -> List[str]:
@@ -1358,9 +1460,10 @@ class TallySyncService:
         ep_url: Optional[str],
         comp: Optional[str],
     ) -> Optional[int]:
-        """Lightweight read-only query fetching max Sales AlterID for a single Tally host+company."""
+        """Lightweight read-only query fetching max Sales AlterID for recent days of a Tally host+company."""
         try:
-            seed_req = TallyXmlBuilder.build_max_alter_id_request(comp)
+            recent_from = date.today() - timedelta(days=10)
+            seed_req = TallyXmlBuilder.build_max_alter_id_request(comp, from_date=recent_from)
             seed_xml = await TallyHttpClient.post_xml(ep_host, ep_port, seed_req, ep_url, timeout=15.0)
             seed_root = ET.fromstring(sanitize_tally_xml(seed_xml))
             seed_alters = [
@@ -2467,6 +2570,8 @@ class TallySyncService:
             for comp in target_companies:
                 if not cls.is_instance_enabled(ep_idx, comp, total_eps, tally_settings):
                     continue
+                if not force and cls._is_archived_old_company(base_url, comp, ep_companies):
+                    continue
 
                 item_alter_key = f"stockitem|{base_url}|{comp or ''}"
                 item_alter_id = cls._endpoint_alter_ids.get(item_alter_key)
@@ -2513,7 +2618,8 @@ class TallySyncService:
                 except Exception as e:
                     if isinstance(e, PermissionError):
                         cls._cached_probe_results = None
-                    cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
+                    cooldown = cls._TIMEOUT_COOLDOWN_SEC if isinstance(e, httpx.TimeoutException) else cls._ENDPOINT_ERROR_COOLDOWN_SEC
+                    cls._endpoint_cooldown_until[base_url] = time.time() + cooldown
                     logger.debug(f"[TallySync] Incremental StockItem poll skipped on {base_url} ({comp}): {e}")
                     break
 
@@ -3232,18 +3338,38 @@ class TallySyncService:
                 for comp in target_companies:
                     if not cls.is_instance_enabled(ep_idx, comp, len(reachable), tally_settings):
                         continue
+                    if (
+                        not force_full
+                        and company_name is None
+                        and from_date is None
+                        and to_date is None
+                        and cls._is_archived_old_company(base_url, comp, ep_companies)
+                    ):
+                        skip_key = f"{base_url}|{comp}"
+                        if skip_key not in cls._skipped_archived_logged:
+                            cls._skipped_archived_logged.add(skip_key)
+                            logger.info(f"[TallySync] Skipping background poll for archived FY company '{comp}' to keep Tally fast.")
+                        continue
+
                     alter_key = f"{base_url}|{comp or ''}"
                     today_reconcile_key = f"{alter_key}|{today.isoformat()}"
+                    if alter_key in cls._endpoint_alter_ids and cls._endpoint_alter_ids[alter_key] >= 0:
+                        cached_aid = cls._endpoint_alter_ids[alter_key]
+                    else:
+                        cached_aid = None
+
+                    comp_default_from = default_from_date
                     if force_full or from_date is not None or to_date is not None:
                         alter_id = None
                     elif today_reconcile_key not in cls._startup_today_reconciled_keys:
-                        # On first poll per (host, company, day) — or after manual sync / DB restore —
-                        # query all of today's e-invoiced bills without AlterID cutoff so no bill is missed.
+                        # On first poll per (host, company, day) — reconcile today's bills only (or last 10 days if uncached)
                         cls._startup_today_reconciled_keys.add(today_reconcile_key)
                         alter_id = None
+                        if cached_aid is not None:
+                            comp_default_from = today
                     else:
-                        if alter_key in cls._endpoint_alter_ids and cls._endpoint_alter_ids[alter_key] >= 0:
-                            alter_id = cls._endpoint_alter_ids[alter_key]
+                        if cached_aid is not None:
+                            alter_id = cached_aid
                         elif len(endpoints) <= 1 and len(reachable) <= 1:
                             # Per-company DB fallback is only safe for a single Tally endpoint,
                             # since separate Tally PCs sharing a company name have independent AlterIDs
@@ -3272,7 +3398,7 @@ class TallySyncService:
                         and alter_id is not None
                         and alter_id >= 0
                     )
-                    req_from_date = None if use_incremental_only else (from_date or default_from_date)
+                    req_from_date = None if use_incremental_only else (from_date or comp_default_from)
                     req_to_date = None if use_incremental_only else eff_to_date
 
                     req_xml = TallyXmlBuilder.build_sales_vouchers_request(
@@ -3291,10 +3417,11 @@ class TallySyncService:
                     except Exception as e:
                         if isinstance(e, PermissionError):
                             cls._cached_probe_results = None
-                        cls._endpoint_cooldown_until[base_url] = time.time() + cls._ENDPOINT_ERROR_COOLDOWN_SEC
+                        cooldown = cls._TIMEOUT_COOLDOWN_SEC if isinstance(e, httpx.TimeoutException) else cls._ENDPOINT_ERROR_COOLDOWN_SEC
+                        cls._endpoint_cooldown_until[base_url] = time.time() + cooldown
                         if record_empty_history:
                             raise
-                        logger.warning(f"[TallySync] Skipping {base_url} ({comp}) for {int(cls._ENDPOINT_ERROR_COOLDOWN_SEC)}s after error: {e}")
+                        logger.warning(f"[TallySync] Skipping {base_url} ({comp}) for {int(cooldown)}s after error: {e}")
                         break
 
                     parsed_vouchers = TallyXmlParser.parse_sales_vouchers(resp_xml, default_company=comp)
