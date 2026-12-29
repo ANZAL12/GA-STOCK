@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import AsyncSessionLocal
 from app.config import settings
 from app.core.websocket_manager import ws_manager
+from app.models.audit import AuditLog
 from app.models.category import Category
 from app.models.inward import InwardBatch
 from app.models.outward import OutwardBatch, OutwardLine
@@ -1954,6 +1955,7 @@ class TallySyncService:
         prod_lookup_by_name = {p.name.strip().lower(): p.id for p in all_products}
         prod_lookup_by_model = {p.model.strip().lower(): p.id for p in all_products}
         prod_by_id = {p.id: p for p in all_products}
+        merged_by_guid, merged_by_name, merged_by_model = await cls._load_merged_product_aliases(db, prod_by_id)
 
         is_tally_2 = bool(company_name and "2025-26" in company_name)
         cat_res = await db.execute(select(Category))
@@ -2213,6 +2215,15 @@ class TallySyncService:
                         or prod_lookup_by_model.get(clean_model_lower)
                         or prod_lookup_by_name.get(clean_model_lower)
                     )
+                    if not matched_prod_id:
+                        merged_target = (
+                            merged_by_name.get(item_name_clean)
+                            or merged_by_model.get(item_name_clean)
+                            or merged_by_model.get(clean_model_lower)
+                            or merged_by_name.get(clean_model_lower)
+                        )
+                        if merged_target:
+                            matched_prod_id = merged_target.id
 
                     if not matched_prod_id:
                         target_cat = await _resolve_target_cat(itm, clean_brand)
@@ -2333,6 +2344,79 @@ class TallySyncService:
             else:
                 return bool(tally_settings.get("enable_tally_1", True))
 
+    @staticmethod
+    async def _load_merged_product_aliases(
+        db: AsyncSession,
+        prod_by_id: Dict[uuid.UUID, Product],
+    ) -> Tuple[Dict[str, Product], Dict[str, Product], Dict[str, Product]]:
+        """
+        Build lookup maps from deleted/merged source products -> live target Product
+        using PRODUCT_MERGED audit entries (following multi-hop merge chains).
+        Prevents Tally sync from re-creating models that were already merged & deleted.
+        """
+        res = await db.execute(
+            select(AuditLog)
+            .where(AuditLog.action == "PRODUCT_MERGED")
+            .order_by(AuditLog.created_at.asc())
+        )
+        merge_logs = list(res.scalars().all())
+        if not merge_logs:
+            return {}, {}, {}
+
+        parent_map: Dict[str, uuid.UUID] = {}
+        for log in merge_logs:
+            det = log.details or {}
+            src_id = str(det.get("source_product_id") or "").strip()
+            tgt_raw = det.get("target_product_id") or log.entity_id
+            if not src_id or not tgt_raw:
+                continue
+            try:
+                parent_map[src_id] = uuid.UUID(str(tgt_raw))
+            except Exception:
+                continue
+
+        def _resolve_live_target(raw_target: Any) -> Optional[Product]:
+            try:
+                cur_uuid = uuid.UUID(str(raw_target))
+            except Exception:
+                return None
+            seen: set[str] = set()
+            while cur_uuid not in prod_by_id:
+                cur_str = str(cur_uuid)
+                if cur_str in seen or cur_str not in parent_map:
+                    return None
+                seen.add(cur_str)
+                cur_uuid = parent_map[cur_str]
+            return prod_by_id.get(cur_uuid)
+
+        merged_by_guid: Dict[str, Product] = {}
+        merged_by_name: Dict[str, Product] = {}
+        merged_by_model: Dict[str, Product] = {}
+
+        for log in merge_logs:
+            det = log.details or {}
+            tgt_prod = _resolve_live_target(det.get("target_product_id") or log.entity_id)
+            if not tgt_prod:
+                continue
+            src_guid = (det.get("source_tally_guid") or "").strip()
+            src_part = (det.get("source_tally_part_number") or "").strip().lower()
+            src_name = (det.get("source_name") or "").strip().lower()
+            src_model = (det.get("source_model") or "").strip().lower()
+            src_brand = (det.get("source_brand") or "").strip().lower()
+
+            if src_guid:
+                merged_by_guid[src_guid] = tgt_prod
+            if src_name:
+                merged_by_name[src_name] = tgt_prod
+            if src_model:
+                merged_by_model[src_model] = tgt_prod
+            if src_part:
+                merged_by_model.setdefault(src_part, tgt_prod)
+            if src_brand and src_model:
+                merged_by_name.setdefault(f"{src_brand} {src_model}", tgt_prod)
+
+        return merged_by_guid, merged_by_name, merged_by_model
+
     @classmethod
     async def _upsert_parsed_stock_items(
         cls,
@@ -2382,9 +2466,11 @@ class TallySyncService:
             return alt_dual
 
         all_existing_prods = list((await db.execute(select(Product))).scalars().all())
+        prod_by_id: Dict[uuid.UUID, Product] = {p.id: p for p in all_existing_prods}
         prod_by_guid: Dict[str, Product] = {p.tally_guid: p for p in all_existing_prods if p.tally_guid}
         prod_by_name: Dict[str, Product] = {p.name.strip().lower(): p for p in all_existing_prods if p.name}
         prod_by_model: Dict[str, Product] = {p.model.strip().lower(): p for p in all_existing_prods if p.model}
+        merged_by_guid, merged_by_name, merged_by_model = await cls._load_merged_product_aliases(db, prod_by_id)
 
         prods_with_serials: set[uuid.UUID] = set()
         if update_existing:
@@ -2442,14 +2528,32 @@ class TallySyncService:
             guid = si.get("guid")
 
             existing_p = None
+            is_merged_alias = False
             if guid and guid in prod_by_guid:
                 existing_p = prod_by_guid[guid]
             elif item_norm in prod_by_name:
                 existing_p = prod_by_name[item_norm]
             elif model_norm and model_norm in prod_by_model:
                 existing_p = prod_by_model[model_norm]
+            else:
+                merged_target = (
+                    (merged_by_guid.get(guid) if guid else None)
+                    or merged_by_name.get(item_norm)
+                    or (merged_by_model.get(model_norm) if model_norm else None)
+                )
+                if merged_target is not None:
+                    existing_p = merged_target
+                    is_merged_alias = True
 
-            if existing_p:
+            if is_merged_alias and existing_p:
+                # Source Tally model was previously merged into existing_p: never re-create source or overwrite target's name/category
+                if guid and not existing_p.tally_guid:
+                    existing_p.tally_guid = guid
+                    prod_by_guid[guid] = existing_p
+                if si.get("part_number") and not existing_p.tally_part_number:
+                    existing_p.tally_part_number = si["part_number"]
+                synced_product_ids.add(existing_p.id)
+            elif existing_p:
                 if update_existing:
                     existing_p.name = item_name
                     existing_p.brand = brand

@@ -770,8 +770,11 @@ async def merge_products(
 
     # Combine stock quantities and preserve missing metadata on target
     source_name = source.name
+    source_brand = source.brand
     source_model = source.model
     source_sku = source.sku
+    source_tally_guid = source.tally_guid
+    source_tally_part_number = source.tally_part_number
     target.opening_stock_qty = max(0, int(target.opening_stock_qty or 0) + int(source.opening_stock_qty or 0))
     target.current_stock_qty = max(0, int(target.current_stock_qty or 0) + int(source.current_stock_qty or 0))
     target.has_had_inward = bool(target.has_had_inward or source.has_had_inward)
@@ -798,7 +801,10 @@ async def merge_products(
         details={
             "source_product_id": str(product_id),
             "source_name": source_name,
+            "source_brand": source_brand,
             "source_model": source_model,
+            "source_tally_guid": source_tally_guid,
+            "source_tally_part_number": source_tally_part_number,
             "target_product_id": str(target.id),
             "target_name": target.name,
             "target_model": target.model,
@@ -821,7 +827,6 @@ async def merge_products(
     )
 
     await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
-    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     await ws_manager.broadcast(
         "stock_updated",
@@ -870,7 +875,6 @@ async def deactivate_product(
     )
 
     await ws_manager.broadcast("product_deleted", {"id": str(product_id)})
-    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 
@@ -914,7 +918,6 @@ async def reactivate_product(
         dispatched_map.get(product.id, 0),
     )
 
-    await _broadcast_created_category(created_alt_cat)
     await ws_manager.broadcast("product_updated", json.loads(resp.model_dump_json()))
     return resp
 
@@ -946,6 +949,7 @@ async def assign_product_brand(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
 
+    created_alt_cat: Optional[Category] = None
     target_cat: Optional[Category] = None
     if req.category_id:
         c_res = await db.execute(select(Category).where(Category.id == req.category_id))
@@ -1006,6 +1010,7 @@ async def assign_product_brand(
         )
         db.add(target_cat)
         await db.flush()
+        created_alt_cat = target_cat
 
     old_brand = product.brand
     product.brand = norm_brand
