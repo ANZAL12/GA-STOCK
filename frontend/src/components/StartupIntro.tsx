@@ -4,10 +4,16 @@ interface StartupIntroProps {
   src?: string;
 }
 
+const isStartupRoute = (): boolean => {
+  if (typeof window === "undefined") return false;
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  return path === "/" || path === "/login";
+};
+
 export const StartupIntro: React.FC<StartupIntroProps> = ({
   src = "/gemini_generated_video_f2b55850.mp4",
 }) => {
-  const [visible, setVisible] = useState(true);
+  const [visible, setVisible] = useState<boolean>(() => isStartupRoute());
   const [fadingOut, setFadingOut] = useState(false);
   const [ready, setReady] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -23,6 +29,8 @@ export const StartupIntro: React.FC<StartupIntroProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
+
     const video = videoRef.current;
     if (video) {
       video.muted = true;
@@ -51,7 +59,7 @@ export const StartupIntro: React.FC<StartupIntroProps> = ({
       window.removeEventListener("keydown", onKeyDown);
       clearTimeout(fallbackTimer);
     };
-  }, [dismiss]);
+  }, [dismiss, visible]);
 
   if (!visible) return null;
 

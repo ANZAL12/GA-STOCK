@@ -5,10 +5,11 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.api.v1.reports import query_stock_by_category_items, query_stock_by_model_items
 from app.core.timezone import format_ist_datetime, format_ist_time, now_ist, today_ist
 from app.database import get_db
 from app.models.category import Category
@@ -20,7 +21,14 @@ from app.models.product import Product
 from app.models.serial import SerialNumber
 from app.models.shop import Shop
 from app.models.user import User
-from app.services.exporter import export_bill_to_pdf, export_inward_register_to_pdf, export_to_pdf
+from app.services.exporter import (
+    export_bill_to_pdf,
+    export_inward_register_to_pdf,
+    export_stock_report_to_excel,
+    export_stock_report_to_pdf,
+    export_to_excel,
+    export_to_pdf,
+)
 from app.services.print_service import PrintService
 
 router = APIRouter(prefix="/print", tags=["print"])
@@ -36,7 +44,7 @@ class PrintBillRequest(BaseModel):
 class PrintReportRequest(BaseModel):
     report_type: str = Field(
         ...,
-        description="One of: 'today_inward_serials', 'stock_by_model', 'stock_out', 'unmatched_outward', 'damaged', 'today_summary'",
+        description="One of: 'today_inward_serials', 'stock_by_model', 'stock_by_category', 'stock_out', 'unmatched_outward', 'damaged', 'today_summary'",
     )
     printer_name: Optional[str] = Field(None, description="Office PC printer name. If null, default is used.")
     category_id: Optional[uuid.UUID] = None
@@ -46,6 +54,7 @@ class PrintReportRequest(BaseModel):
     date_to: Optional[date] = None
     inward_type: Optional[str] = None
     is_matched: Optional[bool] = None
+    available_only: bool = False
     dry_run: bool = Field(False, description="If true, verifies PDF rendering and printer DC without spooling paper.")
 
 
@@ -79,46 +88,30 @@ async def get_office_printers(
     }
 
 
-async def build_godown_report_pdf(
+async def _collect_godown_report_data(
     payload: PrintReportRequest,
     current_user: User,
     db: AsyncSession,
-) -> tuple[str, bytes, int]:
-    """
-    Builds the exact A4 PDF report matching ReportLab templates.
-    Returns (report_title, pdf_bytes, records_count).
-    """
+    *,
+    action_label: str = "Printed",
+) -> dict[str, Any]:
+    """Shared report query builder used for both A4 PDF and Excel (.xlsx) downloads."""
     rtype = payload.report_type.lower().strip()
-    report_title = "Godown Stock Report"
-    subtitle = f"Global Agencies Godown Management  •  Printed by {current_user.full_name}"
-    headers: list[str] = []
-    rows: list[list[Any]] = []
-    col_widths: Optional[list[float]] = None
-    pdf_bytes: Optional[bytes] = None
-    records_count: int = 0
+    subtitle = f"Global Agencies Godown Management  •  {action_label} by {current_user.full_name}"
 
-    # 0. TODAY INWARD SERIAL REGISTER (GROUPED BY MODEL)
     if rtype in ("today_inward_serials", "today_inward_by_model", "inward_serials"):
         today = today_ist()
         target_date_from = payload.date_from or today
         target_date_to = payload.date_to or today
-
         if target_date_from == target_date_to:
-            date_label = target_date_from.strftime("%d %b %Y").upper()
-            report_title = f"INWARD SERIAL REGISTER - {date_label}"
+            report_title = f"INWARD SERIAL REGISTER - {target_date_from.strftime('%d %b %Y').upper()}"
         else:
-            d_from_str = target_date_from.strftime("%d %b %Y").upper()
-            d_to_str = target_date_to.strftime("%d %b %Y").upper()
-            report_title = f"INWARD SERIAL REGISTER - {d_from_str} TO {d_to_str}"
+            report_title = f"INWARD SERIAL REGISTER - {target_date_from.strftime('%d %b %Y').upper()} TO {target_date_to.strftime('%d %b %Y').upper()}"
 
         query = (
             select(
-                InwardBatch,
-                InwardLine,
-                SerialNumber,
-                Product,
-                Category.name.label("category_name"),
-                User.full_name.label("receiver_name"),
+                InwardBatch, InwardLine, SerialNumber, Product,
+                Category.name.label("category_name"), User.full_name.label("receiver_name"),
             )
             .join(InwardLine, InwardBatch.id == InwardLine.batch_id)
             .join(SerialNumber, InwardLine.serial_number_id == SerialNumber.id)
@@ -131,14 +124,8 @@ async def build_godown_report_pdf(
                     func.date(func.timezone("Asia/Kolkata", InwardBatch.created_at)).between(target_date_from, target_date_to),
                 )
             )
-            .order_by(
-                Product.brand.asc(),
-                Product.model.asc(),
-                InwardBatch.created_at.asc(),
-                SerialNumber.serial_number.asc(),
-            )
+            .order_by(Product.brand.asc(), Product.model.asc(), InwardBatch.created_at.asc(), SerialNumber.serial_number.asc())
         )
-
         if payload.product_id:
             query = query.where(InwardBatch.product_id == payload.product_id)
         if payload.category_id:
@@ -146,15 +133,11 @@ async def build_godown_report_pdf(
         if getattr(payload, "inward_type", None):
             query = query.where(InwardBatch.inward_type == payload.inward_type)
 
-        result = await db.execute(query)
-        db_rows = result.all()
-
+        db_rows = (await db.execute(query)).all()
         groups_map: dict[uuid.UUID, dict[str, Any]] = {}
-        stock_in_cnt = 0
-        returns_cnt = 0
-        damaged_cnt = 0
-
-        for b, line, sn, prod, cat_name, u_name in db_rows:
+        stock_in_cnt = returns_cnt = damaged_cnt = 0
+        flat_rows: list[list[Any]] = []
+        for idx, (b, line, sn, prod, cat_name, u_name) in enumerate(db_rows, start=1):
             if prod.id not in groups_map:
                 groups_map[prod.id] = {
                     "product_id": prod.id,
@@ -164,7 +147,6 @@ async def build_godown_report_pdf(
                     "category": cat_name,
                     "serials": [],
                 }
-
             inw_type = b.inward_type or "stock_in"
             if inw_type == "return":
                 returns_cnt += 1
@@ -175,9 +157,7 @@ async def build_godown_report_pdf(
             else:
                 stock_in_cnt += 1
                 inw_label = "Stock In"
-
             time_str = format_ist_time(b.created_at)
-
             groups_map[prod.id]["serials"].append({
                 "serial_number": sn.serial_number,
                 "unit_type": sn.unit_type or "-",
@@ -186,103 +166,93 @@ async def build_godown_report_pdf(
                 "time": time_str,
                 "received_by": u_name,
             })
+            flat_rows.append([
+                idx, prod.brand, prod.model, sn.serial_number,
+                sn.unit_type or "-", inw_label, b.invoice_reference or "-", time_str, u_name,
+            ])
 
         model_groups = list(groups_map.values())
-        total_serials = len(db_rows)
-        records_count = total_serials
-
-        totals = {
-            "total_models": len(model_groups),
-            "total_serials": total_serials,
-            "stock_in": stock_in_cnt,
-            "returns": returns_cnt,
-            "damaged": damaged_cnt,
-        }
-
         filter_desc = "All Models"
         if payload.product_id and model_groups:
-            first_grp = model_groups[0]
-            filter_desc = f"{first_grp['brand']} {first_grp['model']}"
+            filter_desc = f"{model_groups[0]['brand']} {model_groups[0]['model']}"
         elif payload.product_id:
-            p_res = await db.execute(select(Product).where(Product.id == payload.product_id))
-            p_obj = p_res.scalar_one_or_none()
+            p_obj = (await db.execute(select(Product).where(Product.id == payload.product_id))).scalar_one_or_none()
             if p_obj:
                 filter_desc = f"{p_obj.brand} {p_obj.model}"
 
-        pdf_bytes = export_inward_register_to_pdf(
-            title=report_title,
-            subtitle=subtitle,
-            filter_desc=filter_desc,
-            model_groups=model_groups,
-            totals=totals,
+        return {
+            "kind": "inward",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "filter_desc": filter_desc,
+            "model_groups": model_groups,
+            "totals": {
+                "total_models": len(model_groups),
+                "total_serials": len(db_rows),
+                "stock_in": stock_in_cnt,
+                "returns": returns_cnt,
+                "damaged": damaged_cnt,
+            },
+            "headers": ["#", "Brand", "Model", "Serial Number", "Unit", "Inward Type", "Reference", "Time", "Received By"],
+            "rows": flat_rows,
+            "records_count": len(db_rows),
+        }
+
+    if rtype == "stock_by_model":
+        report_title = "Godown Available Stock by Model Report" if payload.available_only else "Godown Stock by Model Report"
+        items = await query_stock_by_model_items(
+            db,
+            category_id=payload.category_id,
+            product_id=payload.product_id,
+            available_only=payload.available_only,
+            include_serials=True,
         )
+        filter_parts = ["Available Only" if payload.available_only else "All Models"]
+        if payload.category_id and items:
+            filter_parts.append(f"Category: {items[0].category_name}")
+        if payload.product_id and items:
+            filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
+        return {
+            "kind": "stock",
+            "mode": "model",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "filter_desc": " | ".join(filter_parts),
+            "model_rows": [i.model_dump() for i in items],
+            "category_rows": None,
+            "records_count": len(items),
+        }
 
-    # 1. STOCK BY MODEL
-    elif rtype == "stock_by_model":
-        report_title = "Godown Stock by Model Report"
-        sn_counts = (
-            select(
-                SerialNumber.product_id,
-                func.count(SerialNumber.id).label("total_received"),
-                func.count(case((SerialNumber.status == SerialStatus.available, 1))).label("available_count"),
-                func.count(case((SerialNumber.status == SerialStatus.dispatched, 1))).label("dispatched_count"),
-                func.count(case((SerialNumber.status == SerialStatus.damaged, 1))).label("damaged_count"),
-            )
-            .group_by(SerialNumber.product_id)
-            .subquery()
+    if rtype == "stock_by_category":
+        report_title = "Godown Available Stock by Category Report" if payload.available_only else "Godown Stock by Category Report"
+        cat_items = await query_stock_by_category_items(
+            db,
+            category_id=payload.category_id,
+            available_only=payload.available_only,
         )
-
-        unmatched_counts = (
-            select(
-                OutwardLine.product_id,
-                func.count(OutwardLine.id).label("unmatched_count"),
-            )
-            .where(OutwardLine.is_matched == False)
-            .group_by(OutwardLine.product_id)
-            .subquery()
+        model_items = await query_stock_by_model_items(
+            db,
+            category_id=payload.category_id,
+            available_only=payload.available_only,
+            include_serials=True,
         )
+        filter_parts = ["Available Only" if payload.available_only else "All Categories"]
+        if payload.category_id and cat_items:
+            filter_parts.append(f"Category: {cat_items[0].category_name}")
+        return {
+            "kind": "stock",
+            "mode": "category",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "filter_desc": " | ".join(filter_parts),
+            "model_rows": [i.model_dump() for i in model_items],
+            "category_rows": [c.model_dump() for c in cat_items],
+            "records_count": len(cat_items),
+        }
 
-        query = (
-            select(
-                Product,
-                Category.name.label("category_name"),
-                func.coalesce(sn_counts.c.available_count, 0).label("available_count"),
-                func.coalesce(sn_counts.c.dispatched_count, 0).label("dispatched_count"),
-                func.coalesce(sn_counts.c.damaged_count, 0).label("damaged_count"),
-                func.coalesce(sn_counts.c.total_received, 0).label("total_received"),
-                func.coalesce(unmatched_counts.c.unmatched_count, 0).label("unmatched_dispatched_count"),
-            )
-            .join(Category, Product.category_id == Category.id)
-            .outerjoin(sn_counts, Product.id == sn_counts.c.product_id)
-            .outerjoin(unmatched_counts, Product.id == unmatched_counts.c.product_id)
-            .where(Product.is_active == True)
-            .order_by(Product.name.asc())
-        )
-
-        if payload.category_id:
-            query = query.where(Product.category_id == payload.category_id)
-
-        result = await db.execute(query)
-        db_rows = result.all()
-
-        headers = [
-            "Product Name", "Category", "Brand", "Model", "Stock Qty",
-            "Available", "Dispatched", "Damaged", "Total Inward",
-            "Unmatched Outward", "Status",
-        ]
-        col_widths = [90.0, 60.0, 45.0, 55.0, 40.0, 40.0, 40.0, 38.0, 40.0, 50.0, 40.0]
-        for p, cat_name, avail, disp, dam, tot_rec, unm_cnt in db_rows:
-            label = "Out of Stock" if p.current_stock_qty <= 0 else "In Stock"
-            rows.append([
-                p.name, cat_name, p.brand, p.model, max(0, p.current_stock_qty),
-                avail, disp, dam, tot_rec, unm_cnt, label
-            ])
-
-    # 2. STOCK OUT DISPATCHES
-    elif rtype in ("stock_out", "unmatched_outward"):
+    if rtype in ("stock_out", "unmatched_outward"):
         is_unmatched_only = (rtype == "unmatched_outward") or (payload.is_matched is False)
         report_title = "Unmatched Outward Dispatches" if is_unmatched_only else "Stock Out Dispatch Report"
-
         query = (
             select(
                 OutwardLine,
@@ -300,7 +270,6 @@ async def build_godown_report_pdf(
             .join(User, OutwardBatch.dispatched_by_user_id == User.id)
             .order_by(OutwardLine.transaction_date.desc(), OutwardLine.created_at.desc())
         )
-
         if payload.shop_id:
             query = query.where(OutwardLine.shop_id == payload.shop_id)
         if payload.product_id:
@@ -314,21 +283,23 @@ async def build_godown_report_pdf(
         elif payload.is_matched is not None:
             query = query.where(OutwardLine.is_matched == payload.is_matched)
 
-        result = await db.execute(query)
-        db_rows = result.all()
-
-        headers = ["Date & Time", "Serial Number", "Product Model", "Destination Shop", "Delivery Ref", "Status", "Dispatcher"]
-        col_widths = [75.0, 85.0, 110.0, 95.0, 60.0, 48.0, 65.0]
-        for l, p_name, p_brand, p_model, s_name, s_city, del_ref, u_name in db_rows:
+        rows: list[list[Any]] = []
+        for l, p_name, p_brand, p_model, s_name, s_city, del_ref, u_name in (await db.execute(query)).all():
             label = "Flagged" if l.is_flagged_for_review else ("Matched" if l.is_matched else "Recorded only")
             s_text = f"{l.serial_text} ({l.unit_type.capitalize()})" if l.unit_type else l.serial_text
             dt_str = format_ist_datetime(l.created_at, "%d %b %Y, %I:%M %p") if l.created_at else str(l.transaction_date)
-            rows.append([
-                dt_str, s_text, p_name, f"{s_name} ({s_city})", del_ref or "-", label, u_name
-            ])
+            rows.append([dt_str, s_text, p_name, f"{s_name} ({s_city})", del_ref or "-", label, u_name])
+        return {
+            "kind": "table",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "headers": ["Date & Time", "Serial Number", "Product Model", "Destination Shop", "Delivery Ref", "Status", "Dispatcher"],
+            "rows": rows,
+            "col_widths": [75.0, 85.0, 110.0, 95.0, 60.0, 48.0, 65.0],
+            "records_count": len(rows),
+        }
 
-    # 3. DAMAGED & UNDER REPAIR
-    elif rtype == "damaged":
+    if rtype == "damaged":
         report_title = "Damaged & Under Repair Stock Report"
         query = (
             select(
@@ -350,34 +321,30 @@ async def build_godown_report_pdf(
         if payload.date_to:
             query = query.where(func.date(func.timezone("Asia/Kolkata", SerialNumber.updated_at)) <= payload.date_to)
 
-        result = await db.execute(query)
-        db_rows = result.all()
-
-        headers = ["Serial Number", "Product", "Brand", "Model", "Condition", "Location/Shop", "Date Marked"]
-        col_widths = [85.0, 105.0, 55.0, 65.0, 65.0, 95.0, 68.0]
-        for sn, p_name, p_brand, p_model, s_name in db_rows:
+        rows = []
+        for sn, p_name, p_brand, p_model, s_name in (await db.execute(query)).all():
             sn_text = f"{sn.serial_number} ({sn.unit_type.capitalize()})" if sn.unit_type else sn.serial_number
             date_marked = format_ist_datetime(sn.updated_at, "%d %b %Y") if sn.updated_at else "-"
-            rows.append([
-                sn_text, p_name, p_brand, p_model, sn.status.value.replace("_", " ").title(),
-                s_name or "Godown", date_marked
-            ])
+            rows.append([sn_text, p_name, p_brand, p_model, sn.status.value.replace("_", " ").title(), s_name or "Godown", date_marked])
+        return {
+            "kind": "table",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "headers": ["Serial Number", "Product", "Brand", "Model", "Condition", "Location/Shop", "Date Marked"],
+            "rows": rows,
+            "col_widths": [85.0, 105.0, 55.0, 65.0, 65.0, 95.0, 68.0],
+            "records_count": len(rows),
+        }
 
-    # 4. TODAY'S / RANGE OPERATIONS SUMMARY
-    elif rtype in ("today_summary", "operations_summary"):
+    if rtype in ("today_summary", "operations_summary"):
         today = today_ist()
         target_date_from = payload.date_from or today
         target_date_to = payload.date_to or today
-
         if target_date_from == target_date_to:
-            date_label = target_date_from.strftime("%d %b %Y").upper()
-            report_title = f"Godown Operations Summary - {date_label}"
+            report_title = f"Godown Operations Summary - {target_date_from.strftime('%d %b %Y').upper()}"
         else:
-            d_from_str = target_date_from.strftime("%d %b %Y").upper()
-            d_to_str = target_date_to.strftime("%d %b %Y").upper()
-            report_title = f"Operations Summary - {d_from_str} TO {d_to_str}"
+            report_title = f"Operations Summary - {target_date_from.strftime('%d %b %Y').upper()} TO {target_date_to.strftime('%d %b %Y').upper()}"
 
-        # Inward batches
         res_in = await db.execute(
             select(InwardBatch, Product.name.label("p_name"), User.full_name.label("u_name"))
             .join(Product, InwardBatch.product_id == Product.id)
@@ -390,7 +357,6 @@ async def build_godown_report_pdf(
             )
             .order_by(InwardBatch.created_at.asc())
         )
-        # Outward batches
         res_out = await db.execute(
             select(OutwardBatch, Shop.name.label("s_name"), User.full_name.label("u_name"))
             .join(Shop, OutwardBatch.shop_id == Shop.id)
@@ -403,29 +369,104 @@ async def build_godown_report_pdf(
             )
             .order_by(OutwardBatch.created_at.asc())
         )
-
-        headers = ["Type", "Reference", "Item / Destination", "Quantity", "User / Time"]
-        col_widths = [60.0, 95.0, 195.0, 50.0, 138.0]
+        rows = []
         for b, p_name, u_name in res_in.all():
-            t_in = format_ist_time(b.created_at)
-            ref = b.invoice_reference or f"Inward #{str(b.id)[:8]}"
-            rows.append(["INWARD", ref, p_name, str(b.quantity), f"{u_name} ({t_in})"])
+            rows.append(["INWARD", b.invoice_reference or f"Inward #{str(b.id)[:8]}", p_name, str(b.quantity), f"{u_name} ({format_ist_time(b.created_at)})"])
         for b, s_name, u_name in res_out.all():
-            t_out = format_ist_time(b.created_at)
-            ref = b.bill_number or f"Dispatch #{str(b.id)[:8]}"
-            rows.append(["DISPATCH", ref, s_name, str(b.quantity), f"{u_name} ({t_out})"])
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported report_type '{payload.report_type}'. Choose today_inward_serials, stock_by_model, stock_out, unmatched_outward, damaged, or today_summary."
+            rows.append(["DISPATCH", b.bill_number or f"Dispatch #{str(b.id)[:8]}", s_name, str(b.quantity), f"{u_name} ({format_ist_time(b.created_at)})"])
+        return {
+            "kind": "table",
+            "report_title": report_title,
+            "subtitle": subtitle,
+            "headers": ["Type", "Reference", "Item / Destination", "Quantity", "User / Time"],
+            "rows": rows,
+            "col_widths": [60.0, 95.0, 195.0, 50.0, 138.0],
+            "records_count": len(rows),
+        }
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unsupported report_type '{payload.report_type}'. Choose today_inward_serials, stock_by_model, stock_by_category, stock_out, unmatched_outward, damaged, or today_summary.",
+    )
+
+
+async def build_godown_report_pdf(
+    payload: PrintReportRequest,
+    current_user: User,
+    db: AsyncSession,
+) -> tuple[str, bytes, int]:
+    """
+    Builds the exact A4 PDF report matching ReportLab templates.
+    Returns (report_title, pdf_bytes, records_count).
+    """
+    data = await _collect_godown_report_data(payload, current_user, db, action_label="Printed")
+    if data["kind"] == "inward":
+        pdf_bytes = export_inward_register_to_pdf(
+            title=data["report_title"],
+            subtitle=data["subtitle"],
+            filter_desc=data["filter_desc"],
+            model_groups=data["model_groups"],
+            totals=data["totals"],
         )
+    elif data["kind"] == "stock":
+        pdf_bytes = export_stock_report_to_pdf(
+            title=data["report_title"],
+            subtitle=data["subtitle"],
+            mode=data["mode"],
+            model_rows=data["model_rows"],
+            category_rows=data["category_rows"],
+            filter_desc=data["filter_desc"],
+        )
+    else:
+        pdf_bytes = export_to_pdf(
+            data["report_title"],
+            data["subtitle"],
+            data["headers"],
+            data["rows"],
+            col_widths=data["col_widths"],
+        )
+    return data["report_title"], pdf_bytes, data["records_count"]
 
-    # Generate PDF bytes if not already generated
-    if pdf_bytes is None:
-        pdf_bytes = export_to_pdf(report_title, subtitle, headers, rows, col_widths=col_widths)
-        records_count = len(rows)
 
-    return report_title, pdf_bytes, records_count
+async def build_godown_report_excel(
+    payload: PrintReportRequest,
+    current_user: User,
+    db: AsyncSession,
+) -> tuple[str, bytes]:
+    """Builds the Excel (.xlsx) workbook for any Godown report type."""
+    data = await _collect_godown_report_data(payload, current_user, db, action_label="Exported")
+    if data["kind"] == "stock":
+        xlsx_bytes = export_stock_report_to_excel(
+            title=data["report_title"],
+            subtitle=data["subtitle"],
+            mode=data["mode"],
+            model_rows=data["model_rows"],
+            category_rows=data["category_rows"],
+            filter_desc=data["filter_desc"],
+        )
+    else:
+        xlsx_bytes = export_to_excel(
+            data["report_title"],
+            data["headers"],
+            data["rows"],
+        )
+    return data["report_title"], xlsx_bytes
+
+
+@router.post("/godown-report/excel")
+async def export_godown_report_excel(
+    payload: PrintReportRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Download any Godown report as an Excel (.xlsx) workbook using exact report filters."""
+    report_title, xlsx_bytes = await build_godown_report_excel(payload, current_user, db)
+    filename = f"{report_title.replace(' ', '_')}_{date.today()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post("/godown-report/preview")

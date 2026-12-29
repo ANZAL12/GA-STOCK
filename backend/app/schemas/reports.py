@@ -40,6 +40,23 @@ class StockByModelItem(BaseModel):
     current_stock_qty: int
     out_of_stock_reminder: bool
     reminder_label: Optional[str] = None
+    available_serials: list[str] = []
+
+
+class StockByCategoryItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    category_id: uuid.UUID
+    category_name: str
+    total_models: int
+    in_stock_models: int
+    out_of_stock_models: int
+    current_stock_qty: int
+    available_count: int
+    dispatched_count: int
+    damaged_count: int
+    total_received: int
+    unmatched_dispatched_count: int
 
 
 class TodayTimelineItem(BaseModel):

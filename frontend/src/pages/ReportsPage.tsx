@@ -6,6 +6,7 @@ import type {
   Category,
   Shop,
   Product,
+  StockByCategoryItem,
   StockByModelItem,
   StockOutReportItem,
   DamagedReportItem,
@@ -36,7 +37,7 @@ import {
 } from "lucide-react";
 
 type MainViewMode = "godown_print" | "raw_tables";
-type ReportTab = "stock_by_model" | "stock_out" | "unmatched" | "damaged" | "audit";
+type ReportTab = "stock_by_model" | "stock_by_category" | "stock_out" | "unmatched" | "damaged" | "audit";
 
 interface GodownReportConfig {
   id: string;
@@ -64,14 +65,25 @@ const GODOWN_REPORTS: GodownReportConfig[] = [
   },
   {
     id: "stock_by_model",
-    title: "Stock by Model Report",
-    subtitle: "Available stock, dispatches, damaged, and negative alert counts",
-    badge: "Inventory Balance",
+    title: "Available Stock by Model",
+    subtitle: "Model-wise available physical stock, serials, dispatches, and damaged counts",
+    badge: "Inventory by Model",
     icon: Package,
     themeColor: "#3C3489",
     bgClass: "bg-[#3C3489]/10",
     textClass: "text-[#3C3489]",
     borderClass: "border-[#3C3489]/30",
+  },
+  {
+    id: "stock_by_category",
+    title: "Available Stock by Category",
+    subtitle: "Category-wise available physical stock, serials, and in-stock model counts",
+    badge: "Inventory by Category",
+    icon: Layers,
+    themeColor: "#0F766E",
+    bgClass: "bg-teal-50",
+    textClass: "text-teal-700",
+    borderClass: "border-teal-200",
   },
   {
     id: "stock_out",
@@ -149,9 +161,11 @@ export const ReportsPage: React.FC = () => {
   const [dateFrom, setDateFrom] = useState<string>(getTodayStr());
   const [dateTo, setDateTo] = useState<string>(getTodayStr());
 
-  // Model & Search Filters
+  // Model, Category & Search Filters
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [selectedCategory, setSelectedCategory] = useState<string>("");
+  const [availableOnlyPrint, setAvailableOnlyPrint] = useState<boolean>(true);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
 
   // Inward & Shop Filters
@@ -162,6 +176,7 @@ export const ReportsPage: React.FC = () => {
   // Preview & Print Execution States
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [printError, setPrintError] = useState<string | null>(null);
 
   // Hidden print iframe and preview iframe
@@ -177,6 +192,8 @@ export const ReportsPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ReportTab>("stock_by_model");
   const [categories, setCategories] = useState<Category[]>([]);
   const [tableCategory, setTableCategory] = useState<string>("");
+  const [tableAvailableOnly, setTableAvailableOnly] = useState<boolean>(true);
+  const [tableModelSearch, setTableModelSearch] = useState<string>("");
   const [tableShop, setTableShop] = useState<string>("");
   const [tableProduct, setTableProduct] = useState<string>("");
   const [tableDateFrom, setTableDateFrom] = useState<string>("");
@@ -187,6 +204,8 @@ export const ReportsPage: React.FC = () => {
   const [tableLoading, setTableLoading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
   const [stockByModel, setStockByModel] = useState<StockByModelItem[]>([]);
+  const [expandedSerialProducts, setExpandedSerialProducts] = useState<Record<string, boolean>>({});
+  const [stockByCategory, setStockByCategory] = useState<StockByCategoryItem[]>([]);
   const [stockOutData, setStockOutData] = useState<StockOutReportItem[]>([]);
   const [unmatchedData, setUnmatchedData] = useState<StockOutReportItem[]>([]);
   const [damagedData, setDamagedData] = useState<DamagedReportItem[]>([]);
@@ -241,13 +260,17 @@ export const ReportsPage: React.FC = () => {
 
   // Build Payload
   const getGodownPayload = (): GodownPrintReportRequest => {
+    const isStockReport =
+      selectedReportType === "stock_by_model" || selectedReportType === "stock_by_category";
     return {
       report_type: selectedReportType,
-      product_id: selectedProduct?.id || null,
+      category_id: isStockReport ? selectedCategory || null : null,
+      product_id: selectedReportType === "stock_by_category" ? null : selectedProduct?.id || null,
       shop_id: selectedShop?.id || null,
-      date_from: selectedReportType === "stock_by_model" ? null : dateFrom || null,
-      date_to: selectedReportType === "stock_by_model" ? null : dateTo || null,
+      date_from: isStockReport ? null : dateFrom || null,
+      date_to: isStockReport ? null : dateTo || null,
       inward_type: selectedReportType === "today_inward_serials" ? selectedInwardType || null : null,
+      available_only: isStockReport ? availableOnlyPrint : false,
     };
   };
 
@@ -349,6 +372,32 @@ export const ReportsPage: React.FC = () => {
     }
   };
 
+  // Direct Excel (.xlsx) Download for active Godown Report
+  const handleDirectDownloadExcel = async () => {
+    try {
+      setIsExportingExcel(true);
+      setPrintError(null);
+      const payload = getGodownPayload();
+      const blob = await apiRequest<Blob>("/print/godown-report/excel", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      const blobUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = `${selectedReportType}_${getTodayStr()}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (err: any) {
+      setPrintError(`Excel export failed: ${err.message || "Unknown error"}`);
+    } finally {
+      setIsExportingExcel(false);
+    }
+  };
+
   // Filtered Products for Model Search Dropdown
   const matchingProducts = (() => {
     const raw = modelSearchQuery.trim();
@@ -376,9 +425,20 @@ export const ReportsPage: React.FC = () => {
       setTableError(null);
 
       if (activeTab === "stock_by_model") {
-        const query = tableCategory ? `?category_id=${tableCategory}` : "";
-        const data = await apiRequest<StockByModelItem[]>(`/reports/stock-by-model${query}`);
+        const params = new URLSearchParams();
+        if (tableCategory) params.append("category_id", tableCategory);
+        params.append("available_only", tableAvailableOnly ? "true" : "false");
+        if (tableModelSearch.trim()) params.append("search", tableModelSearch.trim());
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const data = await apiRequest<StockByModelItem[]>(`/reports/stock-by-model${qs}`);
         setStockByModel(data);
+      } else if (activeTab === "stock_by_category") {
+        const params = new URLSearchParams();
+        if (tableCategory) params.append("category_id", tableCategory);
+        params.append("available_only", tableAvailableOnly ? "true" : "false");
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const data = await apiRequest<StockByCategoryItem[]>(`/reports/stock-by-category${qs}`);
+        setStockByCategory(data);
       } else if (activeTab === "stock_out") {
         const params = new URLSearchParams();
         if (tableShop) params.append("shop_id", tableShop);
@@ -422,13 +482,18 @@ export const ReportsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (mainView === "raw_tables") {
+    if (mainView !== "raw_tables") return;
+    const delay = activeTab === "stock_by_model" && tableModelSearch ? 250 : 0;
+    const timer = setTimeout(() => {
       fetchTableData();
-    }
+    }, delay);
+    return () => clearTimeout(timer);
   }, [
     mainView,
     activeTab,
     tableCategory,
+    tableAvailableOnly,
+    tableModelSearch,
     tableShop,
     tableProduct,
     tableDateFrom,
@@ -438,17 +503,29 @@ export const ReportsPage: React.FC = () => {
     auditEntity,
   ]);
 
-  const handleExportRawFormat = async (format: "csv" | "xlsx" | "pdf") => {
+  const handleExportRawFormat = async (format: "csv" | "xlsx" | "pdf", overrideTab?: ReportTab) => {
+    const targetTab = overrideTab || activeTab;
     try {
       setExportingFormat(format);
       let endpoint = "";
       const params = new URLSearchParams();
       params.append("export", format);
 
-      if (activeTab === "stock_by_model") {
+      if (targetTab === "stock_by_model") {
         endpoint = "/reports/stock-by-model";
-        if (tableCategory) params.append("category_id", tableCategory);
-      } else if (activeTab === "stock_out") {
+        const catId = overrideTab ? selectedCategory : tableCategory;
+        const avail = overrideTab ? availableOnlyPrint : tableAvailableOnly;
+        if (catId) params.append("category_id", catId);
+        if (overrideTab && selectedProduct?.id) params.append("product_id", selectedProduct.id);
+        if (!overrideTab && tableModelSearch.trim()) params.append("search", tableModelSearch.trim());
+        params.append("available_only", avail ? "true" : "false");
+      } else if (targetTab === "stock_by_category") {
+        endpoint = "/reports/stock-by-category";
+        const catId = overrideTab ? selectedCategory : tableCategory;
+        const avail = overrideTab ? availableOnlyPrint : tableAvailableOnly;
+        if (catId) params.append("category_id", catId);
+        params.append("available_only", avail ? "true" : "false");
+      } else if (targetTab === "stock_out") {
         endpoint = "/reports/stock-out";
         if (tableShop) params.append("shop_id", tableShop);
         if (tableProduct) params.append("product_id", tableProduct);
@@ -456,16 +533,16 @@ export const ReportsPage: React.FC = () => {
         if (tableDateTo) params.append("date_to", tableDateTo);
         if (matchedFilter === "matched") params.append("is_matched", "true");
         if (matchedFilter === "unmatched") params.append("is_matched", "false");
-      } else if (activeTab === "unmatched") {
+      } else if (targetTab === "unmatched") {
         endpoint = "/reports/unmatched-outward";
         if (tableShop) params.append("shop_id", tableShop);
         if (tableProduct) params.append("product_id", tableProduct);
         if (tableDateFrom) params.append("date_from", tableDateFrom);
         if (tableDateTo) params.append("date_to", tableDateTo);
-      } else if (activeTab === "damaged") {
+      } else if (targetTab === "damaged") {
         endpoint = "/reports/damaged";
         if (tableProduct) params.append("product_id", tableProduct);
-      } else if (activeTab === "audit") {
+      } else if (targetTab === "audit") {
         endpoint = "/audit";
         if (auditAction) params.append("action", auditAction);
         if (auditEntity) params.append("entity_type", auditEntity);
@@ -480,7 +557,7 @@ export const ReportsPage: React.FC = () => {
       const link = document.createElement("a");
       const dateStr = getTodayStr();
       link.href = blobUrl;
-      link.download = `${activeTab}_report_${dateStr}.${format}`;
+      link.download = `${targetTab}_report_${dateStr}.${format}`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -641,6 +718,42 @@ export const ReportsPage: React.FC = () => {
                   <span>Report Filters ({getActiveReportConfig().title})</span>
                 </div>
 
+                {/* 0. AVAILABLE ONLY + CATEGORY FILTER (for stock_by_model & stock_by_category) */}
+                {(selectedReportType === "stock_by_model" || selectedReportType === "stock_by_category") && (
+                  <div className="space-y-3">
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                      <div>
+                        <span className="text-xs font-bold text-emerald-950 block">Available Stock Only (&gt; 0)</span>
+                        <span className="text-[11px] text-emerald-700">Hide zero-stock models &amp; empty categories</span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={availableOnlyPrint}
+                        onChange={(e) => setAvailableOnlyPrint(e.target.checked)}
+                        className="w-4 h-4 accent-[#3C3489] rounded cursor-pointer"
+                      />
+                    </label>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-bold text-slate-700">Filter by Category:</label>
+                      <select
+                        value={selectedCategory}
+                        onChange={(e) => setSelectedCategory(e.target.value)}
+                        className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#3C3489]/20 focus:border-[#3C3489] text-slate-800 font-medium"
+                      >
+                        <option value="">All Categories</option>
+                        {categories
+                          .filter((c) => (c.product_count ?? 0) > 0)
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name} ({c.product_count} models)
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
                 {/* 1. MODEL SEARCH & FILTER (for today inward & stock by model) */}
                 {(selectedReportType === "today_inward_serials" || selectedReportType === "stock_by_model") && (
                   <div className="space-y-2">
@@ -767,8 +880,8 @@ export const ReportsPage: React.FC = () => {
                   </div>
                 )}
 
-                {/* 4. DATE RANGE PICKER (for all except stock_by_model) */}
-                {selectedReportType !== "stock_by_model" && (
+                {/* 4. DATE RANGE PICKER (for all except stock_by_model & stock_by_category) */}
+                {selectedReportType !== "stock_by_model" && selectedReportType !== "stock_by_category" && (
                   <div className="space-y-3 pt-2">
                     <div className="flex items-center justify-between">
                       <label className="text-xs font-bold text-slate-700">Report Date Range:</label>
@@ -910,24 +1023,13 @@ export const ReportsPage: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setActiveTab(
-                        selectedReportType === "stock_by_model"
-                          ? "stock_by_model"
-                          : selectedReportType === "damaged"
-                          ? "damaged"
-                          : selectedReportType === "unmatched_outward"
-                          ? "unmatched"
-                          : "stock_out"
-                      );
-                      setMainView("raw_tables");
-                      handleExportRawFormat("xlsx");
-                    }}
-                    className="flex-1 py-2 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-[11px] font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-                    title="Export as Excel"
+                    onClick={handleDirectDownloadExcel}
+                    disabled={isExportingExcel || isPreviewing}
+                    className="flex-1 py-2 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-[11px] font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                    title="Export as Excel (.xlsx)"
                   >
                     <FileSpreadsheet size={14} className="text-emerald-600" />
-                    <span>Excel (.xlsx)</span>
+                    <span>{isExportingExcel ? "Exporting..." : "Excel (.xlsx)"}</span>
                   </button>
                 </div>
               </div>
@@ -999,6 +1101,16 @@ export const ReportsPage: React.FC = () => {
               Stock by Model
             </button>
             <button
+              onClick={() => setActiveTab("stock_by_category")}
+              className={`px-3.5 py-2 rounded-xl shrink-0 transition-all cursor-pointer ${
+                activeTab === "stock_by_category"
+                  ? "bg-[#3C3489] text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+              }`}
+            >
+              Stock by Category
+            </button>
+            <button
               onClick={() => setActiveTab("stock_out")}
               className={`px-3.5 py-2 rounded-xl shrink-0 transition-all cursor-pointer ${
                 activeTab === "stock_out"
@@ -1041,23 +1153,81 @@ export const ReportsPage: React.FC = () => {
           </div>
 
           {/* Table Filters */}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs flex flex-wrap items-center gap-3 text-xs">
-            {activeTab === "stock_by_model" && (
-              <div>
-                <label className="block text-slate-500 font-semibold mb-1">Filter Category</label>
-                <select
-                  value={tableCategory}
-                  onChange={(e) => setTableCategory(e.target.value)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-medium"
-                >
-                  <option value="">All Categories</option>
-                  {categories
-                    .filter((c) => (c.product_count ?? 0) > 0)
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
-                </select>
-              </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs flex flex-wrap items-end gap-3 text-xs">
+            {(activeTab === "stock_by_model" || activeTab === "stock_by_category") && (
+              <>
+                <div>
+                  <label className="block text-slate-500 font-semibold mb-1">Filter Category</label>
+                  <select
+                    value={tableCategory}
+                    onChange={(e) => setTableCategory(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-medium"
+                  >
+                    <option value="">All Categories</option>
+                    {categories
+                      .filter((c) => (c.product_count ?? 0) > 0)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                  </select>
+                </div>
+
+                {activeTab === "stock_by_model" && (
+                  <div>
+                    <label className="block text-slate-500 font-semibold mb-1">Search Model / Brand</label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={tableModelSearch}
+                        onChange={(e) => setTableModelSearch(e.target.value)}
+                        placeholder="Search model, brand..."
+                        className="px-3 py-1.5 pr-7 rounded-lg border border-slate-200 bg-white font-medium w-56"
+                      />
+                      {tableModelSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setTableModelSearch("")}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 text-emerald-900 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={tableAvailableOnly}
+                    onChange={(e) => setTableAvailableOnly(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#3C3489] rounded cursor-pointer"
+                  />
+                  <span>Available Stock Only (&gt; 0)</span>
+                </label>
+
+                <div className="ml-auto flex items-center gap-2 text-[11px] font-semibold text-slate-600">
+                  {activeTab === "stock_by_model" ? (
+                    <>
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-100">
+                        {stockByModel.length} models
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Total Stock Qty: {stockByModel.reduce((s, i) => s + i.current_stock_qty, 0)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-100">
+                        {stockByCategory.length} categories
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Total Stock Qty: {stockByCategory.reduce((s, i) => s + i.current_stock_qty, 0)}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </>
             )}
 
             {(activeTab === "stock_out" || activeTab === "unmatched") && (
@@ -1146,7 +1316,7 @@ export const ReportsPage: React.FC = () => {
               </>
             )}
 
-            {activeTab !== "stock_by_model" && (
+            {activeTab !== "stock_by_model" && activeTab !== "stock_by_category" && (
               <>
                 <div>
                   <label className="block text-slate-500 font-semibold mb-1">Date From</label>
@@ -1190,10 +1360,11 @@ export const ReportsPage: React.FC = () => {
                       <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase text-[10px] tracking-wider">
                         <tr>
                           <th className="py-3 px-4">Product Name</th>
-                          <th className="py-3 px-4">Brand & Model</th>
+                          <th className="py-3 px-4">Brand &amp; Model</th>
                           <th className="py-3 px-4">Category</th>
                           <th className="py-3 px-4 text-center">Stock Qty</th>
                           <th className="py-3 px-4 text-center">Available</th>
+                          <th className="py-3 px-4">Available Serial Numbers</th>
                           <th className="py-3 px-4 text-center">Dispatched</th>
                           <th className="py-3 px-4 text-center">Damaged</th>
                           <th className="py-3 px-4 text-center">Total Inward</th>
@@ -1202,22 +1373,109 @@ export const ReportsPage: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                        {stockByModel.map((item) => (
-                          <tr key={item.product_id} className="hover:bg-slate-50/70">
-                            <td className="py-3 px-4 font-bold text-slate-900">{item.name}</td>
-                            <td className="py-3 px-4 font-mono">{item.brand} {item.model}</td>
-                            <td className="py-3 px-4 text-slate-500">{item.category_name}</td>
+                        {stockByModel.map((item) => {
+                          const serials = item.available_serials || [];
+                          const isExpanded = !!expandedSerialProducts[item.product_id];
+                          const visibleSerials = isExpanded ? serials : serials.slice(0, 6);
+                          return (
+                            <tr key={item.product_id} className="hover:bg-slate-50/70 align-top">
+                              <td className="py-3 px-4 font-bold text-slate-900">{item.name}</td>
+                              <td className="py-3 px-4 font-mono">{item.brand} {item.model}</td>
+                              <td className="py-3 px-4 text-slate-500">{item.category_name}</td>
+                              <td className="py-3 px-4 text-center font-bold text-slate-900">{item.current_stock_qty}</td>
+                              <td className="py-3 px-4 text-center font-semibold text-slate-800">{item.available_count}</td>
+                              <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 max-w-sm">
+                                {serials.length === 0 ? (
+                                  <span className="text-slate-400">—</span>
+                                ) : (
+                                  <div className="space-y-1">
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {visibleSerials.map((sn, sIdx) => (
+                                        <span
+                                          key={`${item.product_id}-${sIdx}`}
+                                          className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-900"
+                                        >
+                                          {sn}
+                                        </span>
+                                      ))}
+                                    </div>
+                                    {serials.length > 6 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedSerialProducts((prev) => ({
+                                            ...prev,
+                                            [item.product_id]: !prev[item.product_id],
+                                          }))
+                                        }
+                                        className="text-[10px] font-sans font-semibold text-slate-700 underline cursor-pointer"
+                                      >
+                                        {isExpanded ? "Show less" : `Show all ${serials.length} serials`}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-center text-slate-700">{item.dispatched_count}</td>
+                              <td className="py-3 px-4 text-center text-slate-700">{item.damaged_count}</td>
+                              <td className="py-3 px-4 text-center text-slate-500">{item.total_received}</td>
+                              <td className="py-3 px-4 text-center text-slate-700 font-bold">{item.unmatched_dispatched_count}</td>
+                              <td className="py-3 px-4 text-right">
+                                <Badge label={item.reminder_label || (item.current_stock_qty > 0 ? "In Stock" : "Out of Stock")} />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {stockByModel.length === 0 && (
+                          <tr>
+                            <td colSpan={11} className="py-10 text-center text-slate-400">
+                              No models matched the selected filters.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </>
+                  )}
+
+                  {/* Stock by category header */}
+                  {activeTab === "stock_by_category" && (
+                    <>
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase text-[10px] tracking-wider">
+                        <tr>
+                          <th className="py-3 px-4">Category</th>
+                          <th className="py-3 px-4 text-center">Total Models</th>
+                          <th className="py-3 px-4 text-center">In-Stock Models</th>
+                          <th className="py-3 px-4 text-center">Out-of-Stock Models</th>
+                          <th className="py-3 px-4 text-center">Available Stock Qty</th>
+                          <th className="py-3 px-4 text-center">Available Serials</th>
+                          <th className="py-3 px-4 text-center">Dispatched</th>
+                          <th className="py-3 px-4 text-center">Damaged</th>
+                          <th className="py-3 px-4 text-center">Total Inward</th>
+                          <th className="py-3 px-4 text-center">Unmatched Out</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
+                        {stockByCategory.map((item) => (
+                          <tr key={item.category_id} className="hover:bg-slate-50/70">
+                            <td className="py-3 px-4 font-bold text-slate-900">{item.category_name}</td>
+                            <td className="py-3 px-4 text-center text-slate-600">{item.total_models}</td>
+                            <td className="py-3 px-4 text-center font-semibold text-emerald-700">{item.in_stock_models}</td>
+                            <td className="py-3 px-4 text-center text-slate-400">{item.out_of_stock_models}</td>
                             <td className="py-3 px-4 text-center font-bold text-slate-900">{item.current_stock_qty}</td>
                             <td className="py-3 px-4 text-center font-semibold text-emerald-600">{item.available_count}</td>
                             <td className="py-3 px-4 text-center text-indigo-600">{item.dispatched_count}</td>
                             <td className="py-3 px-4 text-center text-rose-600">{item.damaged_count}</td>
                             <td className="py-3 px-4 text-center text-slate-500">{item.total_received}</td>
                             <td className="py-3 px-4 text-center text-amber-600 font-bold">{item.unmatched_dispatched_count}</td>
-                            <td className="py-3 px-4 text-right">
-                              <Badge label={item.reminder_label || (item.current_stock_qty > 0 ? "In Stock" : "Out of Stock")} />
-                            </td>
                           </tr>
                         ))}
+                        {stockByCategory.length === 0 && (
+                          <tr>
+                            <td colSpan={10} className="py-10 text-center text-slate-400">
+                              No categories matched the selected filters.
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </>
                   )}
@@ -1403,6 +1661,16 @@ export const ReportsPage: React.FC = () => {
                   <span>Download PDF</span>
                 </a>
               )}
+
+              <button
+                type="button"
+                onClick={handleDirectDownloadExcel}
+                disabled={isExportingExcel}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-all shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                <FileSpreadsheet size={13} className="text-emerald-600" />
+                <span>{isExportingExcel ? "Exporting..." : "Export Excel"}</span>
+              </button>
 
               <button
                 type="button"

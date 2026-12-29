@@ -1,9 +1,9 @@
 from datetime import date, datetime, timezone
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -24,10 +24,18 @@ from app.schemas.reports import (
     NeedsAttentionPills,
     OverviewSummaryResponse,
     RecentActivityItem,
+    StockByCategoryItem,
     StockByModelItem,
     TodayTimelineItem,
 )
-from app.services.exporter import export_inward_register_to_pdf, export_to_csv, export_to_excel, export_to_pdf
+from app.services.exporter import (
+    export_inward_register_to_pdf,
+    export_stock_report_to_excel,
+    export_stock_report_to_pdf,
+    export_to_csv,
+    export_to_excel,
+    export_to_pdf,
+)
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -171,20 +179,8 @@ async def get_overview(
     )
 
 
-@router.get("/stock-by-model")
-async def get_stock_by_model(
-    current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-    category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
-    export: Optional[str] = Query(None, pattern="^(csv|xlsx|pdf)$"),
-):
-    """
-    Main area Left column: "Stock by model" overview.
-    Shows available (green), dispatched (amber), damaged (red), total received,
-    and unmatched outward dispatches per product.
-    Supports export via ?export=csv|xlsx|pdf.
-    """
-    # Subqueries for serial counts per product
+def _stock_agg_subqueries():
+    """Shared subqueries for per-product serial counts and unmatched non-cancelled outward counts."""
     sn_counts = (
         select(
             SerialNumber.product_id,
@@ -197,7 +193,6 @@ async def get_stock_by_model(
         .subquery()
     )
 
-    # Subquery for unmatched outward dispatches per product (excluding cancelled)
     unmatched_counts = (
         select(
             OutwardLine.product_id,
@@ -210,12 +205,57 @@ async def get_stock_by_model(
         .group_by(OutwardLine.product_id)
         .subquery()
     )
+    return sn_counts, unmatched_counts
+
+
+async def _fetch_available_serials_map(
+    db: AsyncSession,
+    product_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, list[str]]:
+    """Fetch all available serial numbers for the given product IDs in a single query."""
+    if not product_ids:
+        return {}
+    res = await db.execute(
+        select(
+            SerialNumber.product_id,
+            SerialNumber.serial_number,
+            SerialNumber.unit_type,
+        )
+        .where(
+            SerialNumber.product_id.in_(product_ids),
+            SerialNumber.status == SerialStatus.available,
+        )
+        .order_by(SerialNumber.unit_type.asc(), SerialNumber.serial_number.asc())
+    )
+    sn_map: dict[uuid.UUID, list[str]] = {}
+    for pid, sn, ut in res.all():
+        ut_norm = (ut or "").strip().lower()
+        if ut_norm in ("indoor", "outdoor", "idu", "odu"):
+            label = f"{sn} [{ut_norm.upper()}]"
+        else:
+            label = sn
+        sn_map.setdefault(pid, []).append(label)
+    return sn_map
+
+
+async def query_stock_by_model_items(
+    db: AsyncSession,
+    *,
+    category_id: Optional[uuid.UUID] = None,
+    product_id: Optional[uuid.UUID] = None,
+    available_only: bool = False,
+    search: Optional[str] = None,
+    include_serials: bool = True,
+) -> list[StockByModelItem]:
+    """Shared query returning StockByModelItem rows with optional available serial numbers."""
+    sn_counts, unmatched_counts = _stock_agg_subqueries()
+    avail_expr = func.coalesce(sn_counts.c.available_count, 0)
 
     query = (
         select(
             Product,
             Category.name.label("category_name"),
-            func.coalesce(sn_counts.c.available_count, 0).label("available_count"),
+            avail_expr.label("available_count"),
             func.coalesce(sn_counts.c.dispatched_count, 0).label("dispatched_count"),
             func.coalesce(sn_counts.c.damaged_count, 0).label("damaged_count"),
             func.coalesce(sn_counts.c.total_received, 0).label("total_received"),
@@ -225,17 +265,45 @@ async def get_stock_by_model(
         .outerjoin(sn_counts, Product.id == sn_counts.c.product_id)
         .outerjoin(unmatched_counts, Product.id == unmatched_counts.c.product_id)
         .where(Product.is_active == True)
-        .order_by(Product.name.asc())
+        .order_by(
+            (Product.current_stock_qty > 0).desc(),
+            Product.current_stock_qty.desc(),
+            Product.name.asc(),
+        )
     )
 
     if category_id:
         query = query.where(Product.category_id == category_id)
+    if product_id:
+        query = query.where(Product.id == product_id)
+    if available_only:
+        query = query.where(or_(Product.current_stock_qty > 0, avail_expr > 0))
+    if search and search.strip():
+        tokens = [t.strip() for t in search.strip().split() if t.strip()]
+        if tokens:
+            query = query.where(
+                and_(
+                    *[
+                        or_(
+                            Product.name.ilike(f"%{tok}%"),
+                            Product.brand.ilike(f"%{tok}%"),
+                            Product.model.ilike(f"%{tok}%"),
+                            Category.name.ilike(f"%{tok}%"),
+                        )
+                        for tok in tokens
+                    ]
+                )
+            )
 
     result = await db.execute(query)
     rows = result.all()
 
-    items = []
-    export_rows = []
+    sn_map: dict[uuid.UUID, list[str]] = {}
+    if include_serials and rows:
+        pids = [r[0].id for r in rows if (r[2] or 0) > 0]
+        sn_map = await _fetch_available_serials_map(db, pids)
+
+    items: list[StockByModelItem] = []
     for p, cat_name, avail, disp, dam, tot_rec, unm_cnt in rows:
         oos_rem = (p.current_stock_qty <= 0 and p.has_had_inward)
         label = "No tracked stock left" if oos_rem else None
@@ -257,39 +325,293 @@ async def get_stock_by_model(
                 current_stock_qty=stock_qty,
                 out_of_stock_reminder=oos_rem,
                 reminder_label=label,
+                available_serials=sn_map.get(p.id, []),
             )
         )
+    return items
 
-        if export:
-            export_rows.append(
-                [
-                    p.name,
-                    cat_name,
-                    p.brand,
-                    p.model,
-                    stock_qty,
-                    avail,
-                    disp,
-                    dam,
-                    tot_rec,
-                    unm_cnt,
-                    label or "In stock",
-                ]
-            )
 
-    if export:
+async def query_stock_by_category_items(
+    db: AsyncSession,
+    *,
+    category_id: Optional[uuid.UUID] = None,
+    available_only: bool = True,
+) -> list[StockByCategoryItem]:
+    """Shared query returning per-category stock summary rows."""
+    sn_counts, unmatched_counts = _stock_agg_subqueries()
+    avail_expr = func.coalesce(sn_counts.c.available_count, 0)
+
+    stock_sum = func.coalesce(
+        func.sum(case((Product.current_stock_qty > 0, Product.current_stock_qty), else_=0)), 0
+    )
+    avail_sum = func.coalesce(func.sum(avail_expr), 0)
+
+    query = (
+        select(
+            Category.id.label("category_id"),
+            Category.name.label("category_name"),
+            func.count(Product.id).label("total_models"),
+            func.count(
+                case((or_(Product.current_stock_qty > 0, avail_expr > 0), 1))
+            ).label("in_stock_models"),
+            func.count(
+                case((and_(Product.current_stock_qty <= 0, avail_expr <= 0), 1))
+            ).label("out_of_stock_models"),
+            stock_sum.label("current_stock_qty"),
+            avail_sum.label("available_count"),
+            func.coalesce(func.sum(func.coalesce(sn_counts.c.dispatched_count, 0)), 0).label("dispatched_count"),
+            func.coalesce(func.sum(func.coalesce(sn_counts.c.damaged_count, 0)), 0).label("damaged_count"),
+            func.coalesce(func.sum(func.coalesce(sn_counts.c.total_received, 0)), 0).label("total_received"),
+            func.coalesce(func.sum(func.coalesce(unmatched_counts.c.unmatched_count, 0)), 0).label("unmatched_dispatched_count"),
+        )
+        .join(Product, and_(Product.category_id == Category.id, Product.is_active == True))
+        .outerjoin(sn_counts, Product.id == sn_counts.c.product_id)
+        .outerjoin(unmatched_counts, Product.id == unmatched_counts.c.product_id)
+        .group_by(Category.id, Category.name)
+        .order_by(stock_sum.desc(), Category.name.asc())
+    )
+
+    if category_id:
+        query = query.where(Category.id == category_id)
+    if available_only:
+        query = query.having(or_(stock_sum > 0, avail_sum > 0))
+
+    result = await db.execute(query)
+    rows = result.all()
+
+    return [
+        StockByCategoryItem(
+            category_id=r.category_id,
+            category_name=r.category_name,
+            total_models=r.total_models,
+            in_stock_models=r.in_stock_models,
+            out_of_stock_models=r.out_of_stock_models,
+            current_stock_qty=r.current_stock_qty,
+            available_count=r.available_count,
+            dispatched_count=r.dispatched_count,
+            damaged_count=r.damaged_count,
+            total_received=r.total_received,
+            unmatched_dispatched_count=r.unmatched_dispatched_count,
+        )
+        for r in rows
+    ]
+
+
+@router.get("/stock-by-model")
+async def get_stock_by_model(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
+    product_id: Optional[uuid.UUID] = Query(None, description="Filter by product model"),
+    available_only: bool = Query(False, description="Only include models with available stock > 0"),
+    search: Optional[str] = Query(None, description="Search by product name, brand, model, or category"),
+    export: Optional[str] = Query(None, pattern="^(csv|xlsx|pdf)$"),
+):
+    """
+    Stock by model report.
+    Supports filtering by category, specific model, search text, and available-only stock,
+    including available serial numbers per model. Supports export via ?export=csv|xlsx|pdf.
+    """
+    items = await query_stock_by_model_items(
+        db,
+        category_id=category_id,
+        product_id=product_id,
+        available_only=available_only,
+        search=search,
+        include_serials=True,
+    )
+
+    if export == "pdf":
+        report_title = "Available Stock by Model Report" if available_only else "Stock by Model Report"
+        filter_parts = ["Available Only" if available_only else "All Models"]
+        if category_id and items:
+            filter_parts.append(f"Category: {items[0].category_name}")
+        if product_id and items:
+            filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
+        if search and search.strip():
+            filter_parts.append(f"Search: {search.strip()}")
+
+        pdf_bytes = export_stock_report_to_pdf(
+            title=report_title,
+            subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
+            mode="model",
+            model_rows=[i.model_dump() for i in items],
+            filter_desc=" | ".join(filter_parts),
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename=stock_by_model_{date.today()}.pdf"},
+        )
+
+    if export == "xlsx":
+        report_title = "Available Stock by Model Report" if available_only else "Stock by Model Report"
+        filter_parts = ["Available Only" if available_only else "All Models"]
+        if category_id and items:
+            filter_parts.append(f"Category: {items[0].category_name}")
+        if product_id and items:
+            filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
+        if search and search.strip():
+            filter_parts.append(f"Search: {search.strip()}")
+        xlsx_bytes = export_stock_report_to_excel(
+            title=report_title,
+            subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
+            mode="model",
+            model_rows=[i.model_dump() for i in items],
+            filter_desc=" | ".join(filter_parts),
+        )
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename=stock_by_model_{date.today()}.xlsx"},
+        )
+
+    if export == "csv":
+        export_rows = [
+            [
+                i.name,
+                i.category_name,
+                i.brand,
+                i.model,
+                i.current_stock_qty,
+                i.available_count,
+                i.dispatched_count,
+                i.damaged_count,
+                i.total_received,
+                i.unmatched_dispatched_count,
+                i.reminder_label or "In stock",
+                ", ".join(i.available_serials) if i.available_serials else "-",
+            ]
+            for i in items
+        ]
         headers = [
             "Product Name", "Category", "Brand", "Model", "Stock Qty",
             "Available", "Dispatched", "Damaged", "Total Inward",
-            "Unmatched Outward", "Status",
+            "Unmatched Outward", "Status", "Available Serial Numbers",
         ]
+        report_title = "Available Stock by Model Report" if available_only else "Stock by Model Report"
         return create_export_response(
             export,
-            "Stock by Model Report",
+            report_title,
             "Global Agencies Godown Management",
             headers,
             export_rows,
             f"stock_by_model_{date.today()}",
+        )
+
+    return items
+
+
+@router.get("/stock-by-category")
+async def get_stock_by_category(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
+    available_only: bool = Query(True, description="Only include categories with available stock > 0"),
+    export: Optional[str] = Query(None, pattern="^(csv|xlsx|pdf)$"),
+):
+    """
+    Stock summary grouped by Category.
+    Defaults to available_only=True so categories with positive stock are returned immediately.
+    """
+    items = await query_stock_by_category_items(
+        db,
+        category_id=category_id,
+        available_only=available_only,
+    )
+
+    if export == "pdf":
+        model_items = await query_stock_by_model_items(
+            db,
+            category_id=category_id,
+            available_only=available_only,
+            include_serials=True,
+        )
+        report_title = "Available Stock by Category Report" if available_only else "Stock by Category Report"
+        filter_desc = "Available Only" if available_only else "All Categories"
+        if category_id and items:
+            filter_desc = f"{items[0].category_name} | {filter_desc}"
+        pdf_bytes = export_stock_report_to_pdf(
+            title=report_title,
+            subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
+            mode="category",
+            model_rows=[i.model_dump() for i in model_items],
+            category_rows=[c.model_dump() for c in items],
+            filter_desc=filter_desc,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename=stock_by_category_{date.today()}.pdf"},
+        )
+
+    if export == "xlsx":
+        model_items = await query_stock_by_model_items(
+            db,
+            category_id=category_id,
+            available_only=available_only,
+            include_serials=True,
+        )
+        report_title = "Available Stock by Category Report" if available_only else "Stock by Category Report"
+        filter_desc = "Available Only" if available_only else "All Categories"
+        if category_id and items:
+            filter_desc = f"{items[0].category_name} | {filter_desc}"
+        xlsx_bytes = export_stock_report_to_excel(
+            title=report_title,
+            subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
+            mode="category",
+            model_rows=[i.model_dump() for i in model_items],
+            category_rows=[c.model_dump() for c in items],
+            filter_desc=filter_desc,
+        )
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename=stock_by_category_{date.today()}.xlsx"},
+        )
+
+    if export == "csv":
+        model_items = await query_stock_by_model_items(
+            db,
+            category_id=category_id,
+            available_only=available_only,
+            include_serials=True,
+        )
+        cat_serials: dict[str, list[str]] = {}
+        for m in model_items:
+            if m.available_serials:
+                cat_serials.setdefault(m.category_name, []).extend(
+                    f"{m.brand} {m.model}: {sn}" for sn in m.available_serials
+                )
+        export_rows = [
+            [
+                r.category_name,
+                r.total_models,
+                r.in_stock_models,
+                r.out_of_stock_models,
+                r.current_stock_qty,
+                r.available_count,
+                r.dispatched_count,
+                r.damaged_count,
+                r.total_received,
+                r.unmatched_dispatched_count,
+                ", ".join(cat_serials.get(r.category_name, [])) or "-",
+            ]
+            for r in items
+        ]
+        headers = [
+            "Category", "Total Models", "In-Stock Models", "Out-of-Stock Models",
+            "Available Stock Qty", "Available Serials", "Dispatched", "Damaged",
+            "Total Inward", "Unmatched Outward", "Available Serial Numbers",
+        ]
+        report_title = "Available Stock by Category Report" if available_only else "Stock by Category Report"
+        return create_export_response(
+            export,
+            report_title,
+            "Global Agencies Godown Management",
+            headers,
+            export_rows,
+            f"stock_by_category_{date.today()}",
         )
 
     return items

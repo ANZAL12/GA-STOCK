@@ -196,6 +196,21 @@ export interface StockByModelItem {
   current_stock_qty: number;
   out_of_stock_reminder: boolean;
   reminder_label?: string | null;
+  available_serials?: string[];
+}
+
+export interface StockByCategoryItem {
+  category_id: string;
+  category_name: string;
+  total_models: number;
+  in_stock_models: number;
+  out_of_stock_models: number;
+  current_stock_qty: number;
+  available_count: number;
+  dispatched_count: number;
+  damaged_count: number;
+  total_received: number;
+  unmatched_dispatched_count: number;
 }
 
 export interface TodayTimelineItem {
@@ -598,5 +613,6 @@ export interface GodownPrintReportRequest {
   date_to?: string | null;
   inward_type?: string | null;
   is_matched?: boolean | null;
+  available_only?: boolean;
   dry_run?: boolean;
 }
