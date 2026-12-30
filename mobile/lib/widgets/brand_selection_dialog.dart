@@ -633,6 +633,18 @@ class TallyBrandHelper {
 
     for (int i = 0; i < voucher.items.length; i++) {
       final item = voucher.items[i];
+      if (!item.serialNumberRequired) {
+        continue;
+      }
+      final matchedProd = prodList.where((p) {
+        final itemId = (item.productId ?? '').trim().toLowerCase();
+        if (itemId.isNotEmpty && p.id.toLowerCase() == itemId) return true;
+        final itemClean = item.itemName.trim().toLowerCase();
+        return p.name.trim().toLowerCase() == itemClean || p.model.trim().toLowerCase() == itemClean;
+      }).firstOrNull;
+      if (matchedProd != null && !matchedProd.serialNumberRequired) {
+        continue;
+      }
       if (!hasConfirmedDbBrand(item, products: prodList)) {
         if (!context.mounted) return false;
         // Prompt brand and unit type selection for this unconfirmed model

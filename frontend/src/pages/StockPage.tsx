@@ -78,6 +78,7 @@ export const StockPage: React.FC = () => {
     description: "",
     is_active: true,
     has_dual_serial: false,
+    serial_number_required: true,
   });
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -642,6 +643,7 @@ export const StockPage: React.FC = () => {
       description: p.description || "",
       is_active: p.is_active,
       has_dual_serial: Boolean(p.has_dual_serial),
+      serial_number_required: p.serial_number_required ?? true,
     });
     setFormError(null);
     setShowMergeSection(false);
@@ -845,6 +847,7 @@ export const StockPage: React.FC = () => {
             opening_stock_qty: Number(formData.opening_stock_qty) || 0,
             is_active: formData.is_active,
             has_dual_serial: formData.has_dual_serial,
+            serial_number_required: formData.serial_number_required,
           }),
         });
         setProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -862,6 +865,7 @@ export const StockPage: React.FC = () => {
             description: formData.description?.trim() || null,
             opening_stock_qty: Number(formData.opening_stock_qty) || 0,
             has_dual_serial: formData.has_dual_serial,
+            serial_number_required: formData.serial_number_required,
           }),
         });
         // Instantly display the newly added product on screen!
@@ -1231,6 +1235,11 @@ export const StockPage: React.FC = () => {
                   {p.has_dual_serial && (
                     <span className="text-[10px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
                       Dual Serial (Indoor / Outdoor)
+                    </span>
+                  )}
+                  {p.serial_number_required === false && (
+                    <span className="text-[10px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">
+                      No Serial Scan in Bills
                     </span>
                   )}
                   {!p.is_active && (
@@ -1989,6 +1998,50 @@ export const StockPage: React.FC = () => {
                   return null;
                 })()}
               </div>
+
+              {isAdmin && (
+                <div className="sm:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-4">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                        Show in Bills (Scan Serial)
+                      </span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                        formData.serial_number_required
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-slate-200 text-slate-700 border-slate-300"
+                      }`}>
+                        {formData.serial_number_required ? "ON — Scan Required" : "OFF — No Scan Needed"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      {formData.serial_number_required
+                        ? "When this item is billed in Tally, staff must scan its serial number before dispatching."
+                        : "When billed in Tally, this item skips serial scanning automatically (not required to scan)."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={formData.serial_number_required}
+                    onClick={() =>
+                      setFormData({
+                        ...formData,
+                        serial_number_required: !formData.serial_number_required,
+                      })
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      formData.serial_number_required ? "bg-[#3C3489]" : "bg-slate-300"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                        formData.serial_number_required ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
 
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">

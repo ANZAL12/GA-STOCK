@@ -733,6 +733,7 @@ class TallyVoucherItem {
   final String? matchedProductBrand;
   final bool isNewModel;
   final bool hasDualSerial;
+  final bool serialNumberRequired;
 
   TallyVoucherItem({
     required this.id,
@@ -751,6 +752,7 @@ class TallyVoucherItem {
     this.matchedProductBrand,
     this.isNewModel = false,
     this.hasDualSerial = false,
+    this.serialNumberRequired = true,
   });
 
   TallyVoucherItem copyWith({
@@ -770,6 +772,7 @@ class TallyVoucherItem {
     String? matchedProductBrand,
     bool? isNewModel,
     bool? hasDualSerial,
+    bool? serialNumberRequired,
   }) {
     return TallyVoucherItem(
       id: id ?? this.id,
@@ -788,6 +791,7 @@ class TallyVoucherItem {
       matchedProductBrand: matchedProductBrand ?? this.matchedProductBrand,
       isNewModel: isNewModel ?? this.isNewModel,
       hasDualSerial: hasDualSerial ?? this.hasDualSerial,
+      serialNumberRequired: serialNumberRequired ?? this.serialNumberRequired,
     );
   }
 
@@ -821,6 +825,7 @@ class TallyVoucherItem {
       matchedProductBrand: json['matched_product_brand'],
       isNewModel: json['is_new_model'] == true,
       hasDualSerial: dual,
+      serialNumberRequired: json['serial_number_required'] ?? true,
     );
   }
 
@@ -842,6 +847,7 @@ class TallyVoucherItem {
       'matched_product_brand': matchedProductBrand,
       'is_new_model': isNewModel,
       'has_dual_serial': hasDualSerial,
+      'serial_number_required': serialNumberRequired,
     };
   }
 }

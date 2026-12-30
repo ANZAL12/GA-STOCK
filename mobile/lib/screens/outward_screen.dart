@@ -273,9 +273,12 @@ class _OutwardScreenState extends State<OutwardScreen> {
         _remarksController.text = remarksParts.join(' • ');
       }
 
-      // 3. Immediately select first product model from bill items
+      // 3. Immediately select first serial-required product model from bill items
       if (tv.items.isNotEmpty) {
-        final firstItem = tv.items.first;
+        final firstItem = tv.items.firstWhere(
+          (it) => _isTallyItemScanRequired(it),
+          orElse: () => tv.items.first,
+        );
         _selectedTallyItemId = firstItem.id;
         final resolved = _resolveTallyProduct(firstItem);
         _selectedProduct = resolved;
@@ -597,7 +600,10 @@ class _OutwardScreenState extends State<OutwardScreen> {
                 _activeFilterModelId = _selectedProduct!.id;
               }
             } else if (_tallyVoucher!.items.isNotEmpty) {
-              final firstItem = _tallyVoucher!.items.first;
+              final firstItem = _tallyVoucher!.items.firstWhere(
+                (it) => _isTallyItemScanRequired(it),
+                orElse: () => _tallyVoucher!.items.first,
+              );
               _selectedTallyItemId = firstItem.id;
               _selectedProduct = _resolveTallyProduct(firstItem);
               _activeFilterModelId = _selectedProduct!.id;
@@ -620,7 +626,10 @@ class _OutwardScreenState extends State<OutwardScreen> {
             _products = List.from(OfflineManager().products);
           }
           if (_tallyVoucher != null && _selectedProduct == null && _tallyVoucher!.items.isNotEmpty) {
-            final firstItem = _tallyVoucher!.items.first;
+            final firstItem = _tallyVoucher!.items.firstWhere(
+              (it) => _isTallyItemScanRequired(it),
+              orElse: () => _tallyVoucher!.items.first,
+            );
             _selectedTallyItemId = firstItem.id;
             _selectedProduct = _resolveTallyProduct(firstItem);
             _activeFilterModelId = _selectedProduct!.id;
@@ -826,7 +835,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
       brand: brandGuess.length <= 15 ? brandGuess : 'Tally',
       categoryId: catId,
       unit: item.uom ?? 'NOS',
-      serialNumberRequired: true,
+      serialNumberRequired: item.serialNumberRequired,
       currentStockQty: item.quantity.toInt(),
       outOfStockReminder: false,
       hasDualSerial: isDualFallback,
@@ -1040,13 +1049,20 @@ class _OutwardScreenState extends State<OutwardScreen> {
     return null;
   }
 
-  /// Summarizes required billed units vs currently scanned serials for each distinct product in [_tallyVoucher].
+  bool _isTallyItemScanRequired(TallyVoucherItem item) {
+    if (!item.serialNumberRequired) return false;
+    final resolved = _resolveTallyProduct(item);
+    return resolved.serialNumberRequired;
+  }
+
+  /// Summarizes required billed units vs currently scanned serials for each serial-required product in [_tallyVoucher].
   List<({Product prod, TallyVoucherItem item, int billedUnits, int targetSerials, int scannedTotal, int inScanned, int outScanned})>
       _getTallyModelProgressList() {
     if (_tallyVoucher == null) return [];
     final Map<String, ({Product prod, TallyVoucherItem item, int billedUnits})> grouped = {};
     final List<String> order = [];
     for (final item in _tallyVoucher!.items) {
+      if (!_isTallyItemScanRequired(item)) continue;
       final prod = _resolveTallyProduct(item);
       final key = prod.id.toLowerCase();
       final qty = item.quantity.toInt();
@@ -1189,11 +1205,12 @@ class _OutwardScreenState extends State<OutwardScreen> {
     return true;
   }
 
-  /// Strictly only models parsed from this specific Tally bill
+  /// Strictly only serial-required models parsed from this specific Tally bill
   List<Product> get _tallyBillProducts {
     if (_tallyVoucher == null) return [];
     final Map<String, Product> uniqueProds = {};
     for (final item in _tallyVoucher!.items) {
+      if (!_isTallyItemScanRequired(item)) continue;
       final p = _resolveTallyProduct(item);
       uniqueProds[p.id] = p;
     }
@@ -3047,8 +3064,30 @@ class _OutwardScreenState extends State<OutwardScreen> {
     });
   }
 
-  void _onPressSubmitDispatch() {
-    if (_selectedShop == null || _scannedItems.isEmpty) return;
+  void _onPressSubmitDispatch() async {
+    if (_selectedShop == null) return;
+    if (_scannedItems.isEmpty) {
+      if (_tallyVoucher != null && _getTallyModelProgressList().isEmpty) {
+        setState(() => _submitting = true);
+        try {
+          await _api.markTallyVoucherProcessed(
+            _tallyVoucher!.id,
+            processed: true,
+            notes: 'Completed without serial scan (no serial-required items)',
+          );
+          if (!mounted) return;
+          _showToast('Bill ${_tallyVoucher!.voucherNumber} marked complete!', const Color(0xFF059669));
+          Navigator.pop(context, true);
+        } catch (e) {
+          if (mounted) {
+            _showSimpleAlert('Failed', e.toString().replaceAll('Exception:', '').trim());
+          }
+        } finally {
+          if (mounted) setState(() => _submitting = false);
+        }
+      }
+      return;
+    }
 
     // For Tally bills, ensure every model in the bill has all required units scanned
     if (_tallyVoucher != null) {
@@ -5070,10 +5109,11 @@ class _OutwardScreenState extends State<OutwardScreen> {
             return pid == currentProdId && e.unitType?.toLowerCase() == 'outdoor';
           }).length;
 
-    // Distinct models in current batch + selected + all Tally bill items
+    // Distinct models in current batch + selected + serial-required Tally bill items
     final Map<String, Product> modelMap = {};
     if (_tallyVoucher != null) {
       for (final item in _tallyVoucher!.items) {
+        if (!_isTallyItemScanRequired(item)) continue;
         final p = _resolveTallyProduct(item);
         modelMap[p.id] = p;
       }
@@ -5701,7 +5741,7 @@ class _OutwardScreenState extends State<OutwardScreen> {
         ),
 
         // Bottom submit
-        if (_scannedItems.isNotEmpty)
+        if (_scannedItems.isNotEmpty || (_tallyVoucher != null && _getTallyModelProgressList().isEmpty))
           Container(
             padding: EdgeInsets.all(context.isLandscapeTablet ? 8 : (context.isTablet ? 24 : 16)),
             decoration: const BoxDecoration(
@@ -5726,9 +5766,11 @@ class _OutwardScreenState extends State<OutwardScreen> {
                   child: _submitting
                       ? const CircularProgressIndicator(color: Colors.white, strokeWidth: 2)
                       : Text(
-                          distinctModelCount > 1
-                              ? 'Submit Dispatch (${_scannedItems.length} Serials across $distinctModelCount Models)'
-                              : 'Submit Dispatch (${_scannedItems.length} Serials)',
+                          (_scannedItems.isEmpty && _tallyVoucher != null && _getTallyModelProgressList().isEmpty)
+                              ? 'Mark Bill Complete (No Serial Scan Needed)'
+                              : (distinctModelCount > 1
+                                  ? 'Submit Dispatch (${_scannedItems.length} Serials across $distinctModelCount Models)'
+                                  : 'Submit Dispatch (${_scannedItems.length} Serials)'),
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: context.isLandscapeTablet ? 14 : (context.isTablet ? 17 : 14),

@@ -105,6 +105,7 @@ class TallyVoucherItemResponse(BaseModel):
     matched_product_brand: Optional[str] = None
     is_new_model: bool = False
     has_dual_serial: bool = False
+    serial_number_required: bool = True
     created_at: datetime
 
 

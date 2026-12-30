@@ -13,6 +13,17 @@ import '../widgets/search_matcher.dart';
 import '../widgets/top_toast.dart';
 import 'outward_screen.dart';
 
+bool _isVoucherItemScanRequired(ApiService api, TallyVoucherItem itm) {
+  if (!itm.serialNumberRequired) return false;
+  final prodPool = api.cachedProducts ?? OfflineManager().products;
+  final pid = (itm.productId ?? '').trim().toLowerCase();
+  if (pid.isNotEmpty) {
+    final p = prodPool.where((prod) => prod.id.toLowerCase() == pid).firstOrNull;
+    if (p != null) return p.serialNumberRequired;
+  }
+  return true;
+}
+
 class TallyBillsScreen extends StatefulWidget {
   const TallyBillsScreen({super.key});
 
@@ -482,6 +493,51 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
     _debounceTimer = Timer(const Duration(milliseconds: 300), () {
       _loadData(showIndicator: false);
     });
+  }
+
+  bool _isItemScanRequired(TallyVoucherItem itm) => _isVoucherItemScanRequired(_api, itm);
+
+  Future<void> _markNoSerialBillDone(TallySalesVoucher v) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text('Complete Without Serial Scan?', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        content: Text(
+          'All items in Bill ${v.voucherNumber} (${v.partyName}) have "Show in Bills (Scan Serial)" turned off.\n\nMark this bill as completed?',
+          style: const TextStyle(fontSize: 13),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF059669), foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Mark Done'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _openingVoucherId = v.id);
+    try {
+      await _api.markTallyVoucherProcessed(
+        v.id,
+        processed: true,
+        notes: 'Completed without serial scan (no serial-required items)',
+      );
+      if (!mounted) return;
+      setState(() {
+        _allVouchers.removeWhere((x) => x.id == v.id);
+        _vouchers.removeWhere((x) => x.id == v.id);
+      });
+      TopToast.show(context, message: 'Bill ${v.voucherNumber} marked complete!', backgroundColor: const Color(0xFF059669));
+    } catch (e) {
+      if (mounted) {
+        TopToast.show(context, message: e.toString().replaceAll('Exception:', '').trim(), backgroundColor: const Color(0xFFDC2626));
+      }
+    } finally {
+      if (mounted) setState(() => _openingVoucherId = null);
+    }
   }
 
   Future<void> _openOutwardScan(TallySalesVoucher v) async {
@@ -1178,7 +1234,35 @@ class _TallyBillsScreenState extends State<TallyBillsScreen> {
                     ] else
                       const Spacer(),
                     const SizedBox(width: 8),
-                    InkWell(
+                    if (v.items.isNotEmpty && v.items.every((it) => !_isItemScanRequired(it))) ...[
+                      InkWell(
+                        onTap: anyOpening ? null : () => _markNoSerialBillDone(v),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF059669),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.check_circle_outline_rounded, size: 12, color: Colors.white),
+                              SizedBox(width: 4),
+                              Text(
+                                'Mark Done (No Scan)',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ] else
+                      InkWell(
                       onTap: anyOpening ? null : () => _openOutwardScan(v),
                       borderRadius: BorderRadius.circular(6),
                       child: Container(
@@ -1300,8 +1384,29 @@ class _VoucherDetailDialogState extends State<_VoucherDetailDialog> {
     }
   }
 
+  bool _isDialogItemScanRequired(TallyVoucherItem itm) => _isVoucherItemScanRequired(_api, itm);
+
   void _copyToOutward() async {
     final v = _detail ?? widget.initialSummary;
+    final allNoSerial = v.items.isNotEmpty && v.items.every((it) => !_isDialogItemScanRequired(it));
+    if (allNoSerial) {
+      try {
+        await _api.markTallyVoucherProcessed(
+          v.id,
+          processed: true,
+          notes: 'Completed without serial scan (no serial-required items)',
+        );
+        if (!mounted) return;
+        Navigator.pop(context, true);
+        widget.onStatusChanged();
+        TopToast.show(context, message: 'Bill ${v.voucherNumber} marked complete!', backgroundColor: const Color(0xFF059669));
+      } catch (e) {
+        if (mounted) {
+          TopToast.show(context, message: e.toString().replaceAll('Exception:', '').trim(), backgroundColor: const Color(0xFFDC2626));
+        }
+      }
+      return;
+    }
 
     // Check if any items need brand selection
     final confirmed = await TallyBrandHelper.checkAndPromptBrands(
@@ -1529,13 +1634,25 @@ class _VoucherDetailDialogState extends State<_VoucherDetailDialog> {
                   Expanded(
                     child: ElevatedButton.icon(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF1E1B4B),
+                        backgroundColor: (v.items.isNotEmpty && v.items.every((it) => !_isDialogItemScanRequired(it)))
+                            ? const Color(0xFF059669)
+                            : const Color(0xFF1E1B4B),
                         foregroundColor: Colors.white,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         padding: const EdgeInsets.symmetric(vertical: 11),
                       ),
-                      icon: const Icon(Icons.output_rounded, size: 16),
-                      label: const Text('Open Dispatch Scan', style: TextStyle(fontWeight: FontWeight.bold)),
+                      icon: Icon(
+                        (v.items.isNotEmpty && v.items.every((it) => !_isDialogItemScanRequired(it)))
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.output_rounded,
+                        size: 16,
+                      ),
+                      label: Text(
+                        (v.items.isNotEmpty && v.items.every((it) => !_isDialogItemScanRequired(it)))
+                            ? 'Mark Done (No Scan)'
+                            : 'Open Dispatch Scan',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
                       onPressed: _copyToOutward,
                     ),
                   ),
@@ -1549,11 +1666,12 @@ class _VoucherDetailDialogState extends State<_VoucherDetailDialog> {
   }
 
   Widget _buildItemTile(TallyVoucherItem itm) {
+    final scanRequired = _isDialogItemScanRequired(itm);
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: scanRequired ? Colors.white : const Color(0xFFF8FAFC),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
@@ -1569,13 +1687,31 @@ class _VoucherDetailDialogState extends State<_VoucherDetailDialog> {
                   children: [
                     Text(
                       itm.itemName,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.bold,
-                        color: Color(0xFF0F172A),
+                        color: scanRequired ? const Color(0xFF0F172A) : const Color(0xFF64748B),
                       ),
                     ),
-                    if (itm.hasDualSerial) ...[
+                    if (!scanRequired) ...[
+                      const SizedBox(height: 3),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(color: const Color(0xFFCBD5E1), width: 0.8),
+                        ),
+                        child: const Text(
+                          'No Serial Scan Needed',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF475569),
+                          ),
+                        ),
+                      ),
+                    ] else if (itm.hasDualSerial) ...[
                       const SizedBox(height: 3),
                       Row(
                         children: [

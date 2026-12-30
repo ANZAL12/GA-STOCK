@@ -494,6 +494,7 @@ async def list_sales_vouchers(
             p_obj = prod_by_id.get(itm.product_id) if itm.product_id else None
             p_cat = cat_by_id.get(p_obj.category_id) if (p_obj and p_obj.category_id) else None
             cat_name = p_cat.name if p_cat else ""
+            item_serial_required = bool(p_obj.serial_number_required) if p_obj else True
             item_is_dual = TallySyncService.is_dual_serial_model(itm.item_name, cat_name)
             if not item_is_dual and p_cat and (p_cat.has_dual_serial or TallySyncService.is_dual_serial_category(p_cat.name)):
                 name_u = itm.item_name.upper()
@@ -505,7 +506,7 @@ async def list_sales_vouchers(
                 )
                 if not any(acc in name_u for acc in accessories) and TallySyncService.is_dual_serial_category(p_cat.name):
                     item_is_dual = True
-            if item_is_dual:
+            if item_is_dual and item_serial_required:
                 has_dual = True
 
             items_list.append(
@@ -525,6 +526,7 @@ async def list_sales_vouchers(
                     matched_product_model=p_obj.model if p_obj else None,
                     matched_product_brand=p_obj.brand if p_obj else None,
                     has_dual_serial=item_is_dual,
+                    serial_number_required=item_serial_required,
                     is_new_model=(p_obj is None),
                     created_at=itm.created_at,
                 )
@@ -715,6 +717,7 @@ async def get_sales_voucher_detail(
         recognized_brands = {"GENERAL", "HAIER", "FORMENTY", "CARRIER", "ROCKWELL", "MIDEA"}
         is_known_brand = p_brand in recognized_brands
         is_new_model = not existed_in_db
+        item_serial_required = bool(p_obj.serial_number_required) if p_obj else True
 
         items_res.append(
             TallyVoucherItemResponse(
@@ -734,6 +737,7 @@ async def get_sales_voucher_detail(
                 matched_product_brand=p_obj.brand if (p_obj and is_known_brand) else None,
                 is_new_model=is_new_model,
                 has_dual_serial=is_item_dual,
+                serial_number_required=item_serial_required,
                 created_at=itm.created_at,
             )
         )
@@ -741,7 +745,7 @@ async def get_sales_voucher_detail(
     if needs_commit:
         await db.commit()
 
-    has_any_dual = any(i.has_dual_serial for i in items_res)
+    has_any_dual = any(i.has_dual_serial and i.serial_number_required for i in items_res)
 
     return TallySalesVoucherDetailResponse(
         id=v.id,

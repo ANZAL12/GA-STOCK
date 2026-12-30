@@ -2576,7 +2576,6 @@ class TallySyncService:
                         prod_by_guid[guid] = existing_p
                     if si.get("part_number"):
                         existing_p.tally_part_number = si["part_number"]
-                    existing_p.serial_number_required = serial_req
                     existing_p.source = "TALLY"
                     prod_by_name[item_norm] = existing_p
                     if model_norm:
