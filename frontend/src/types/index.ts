@@ -607,8 +607,10 @@ export interface GodownPrintReportRequest {
   report_type: string;
   printer_name?: string | null;
   category_id?: string | null;
+  category_ids?: string[] | null;
   shop_id?: string | null;
   product_id?: string | null;
+  product_ids?: string[] | null;
   date_from?: string | null;
   date_to?: string | null;
   inward_type?: string | null;

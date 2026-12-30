@@ -242,7 +242,9 @@ async def query_stock_by_model_items(
     db: AsyncSession,
     *,
     category_id: Optional[uuid.UUID] = None,
+    category_ids: Optional[list[uuid.UUID]] = None,
     product_id: Optional[uuid.UUID] = None,
+    product_ids: Optional[list[uuid.UUID]] = None,
     available_only: bool = False,
     search: Optional[str] = None,
     include_serials: bool = True,
@@ -272,10 +274,13 @@ async def query_stock_by_model_items(
         )
     )
 
-    if category_id:
-        query = query.where(Product.category_id == category_id)
-    if product_id:
-        query = query.where(Product.id == product_id)
+    effective_cids = list(dict.fromkeys([*(category_ids or []), *([category_id] if category_id else [])]))
+    effective_pids = list(dict.fromkeys([*(product_ids or []), *([product_id] if product_id else [])]))
+
+    if effective_cids:
+        query = query.where(Product.category_id.in_(effective_cids))
+    if effective_pids:
+        query = query.where(Product.id.in_(effective_pids))
     if available_only:
         query = query.where(or_(Product.current_stock_qty > 0, avail_expr > 0))
     if search and search.strip():
@@ -335,6 +340,7 @@ async def query_stock_by_category_items(
     db: AsyncSession,
     *,
     category_id: Optional[uuid.UUID] = None,
+    category_ids: Optional[list[uuid.UUID]] = None,
     available_only: bool = True,
 ) -> list[StockByCategoryItem]:
     """Shared query returning per-category stock summary rows."""
@@ -371,8 +377,9 @@ async def query_stock_by_category_items(
         .order_by(stock_sum.desc(), Category.name.asc())
     )
 
-    if category_id:
-        query = query.where(Category.id == category_id)
+    effective_cids = list(dict.fromkeys([*(category_ids or []), *([category_id] if category_id else [])]))
+    if effective_cids:
+        query = query.where(Category.id.in_(effective_cids))
     if available_only:
         query = query.having(or_(stock_sum > 0, avail_sum > 0))
 
@@ -402,41 +409,54 @@ async def get_stock_by_model(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     category_id: Optional[uuid.UUID] = Query(None, description="Filter by category"),
+    category_ids: Optional[list[uuid.UUID]] = Query(None, description="Filter by multiple categories"),
     product_id: Optional[uuid.UUID] = Query(None, description="Filter by product model"),
+    product_ids: Optional[list[uuid.UUID]] = Query(None, description="Filter by multiple product models"),
     available_only: bool = Query(False, description="Only include models with available stock > 0"),
     search: Optional[str] = Query(None, description="Search by product name, brand, model, or category"),
     export: Optional[str] = Query(None, pattern="^(csv|xlsx|pdf)$"),
 ):
     """
     Stock by model report.
-    Supports filtering by category, specific model, search text, and available-only stock,
+    Supports filtering by category(s), specific model(s), search text, and available-only stock,
     including available serial numbers per model. Supports export via ?export=csv|xlsx|pdf.
     """
     items = await query_stock_by_model_items(
         db,
         category_id=category_id,
+        category_ids=category_ids,
         product_id=product_id,
+        product_ids=product_ids,
         available_only=available_only,
         search=search,
         include_serials=True,
     )
 
+    selected_pids_count = len(set([*(product_ids or []), *([product_id] if product_id else [])]))
+    selected_cids_count = len(set([*(category_ids or []), *([category_id] if category_id else [])]))
+
+    def _model_filter_desc() -> str:
+        parts = ["Available Only" if available_only else "All Models"]
+        if selected_cids_count > 1:
+            parts.append(f"{selected_cids_count} Categories")
+        elif selected_cids_count == 1 and items:
+            parts.append(f"Category: {items[0].category_name}")
+        if selected_pids_count > 1:
+            parts.append(f"{len(items)} Selected Models")
+        elif selected_pids_count == 1 and items:
+            parts.append(f"Model: {items[0].brand} {items[0].model}")
+        if search and search.strip():
+            parts.append(f"Search: {search.strip()}")
+        return " | ".join(parts)
+
     if export == "pdf":
         report_title = "Available Stock by Model Report" if available_only else "Stock by Model Report"
-        filter_parts = ["Available Only" if available_only else "All Models"]
-        if category_id and items:
-            filter_parts.append(f"Category: {items[0].category_name}")
-        if product_id and items:
-            filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
-        if search and search.strip():
-            filter_parts.append(f"Search: {search.strip()}")
-
         pdf_bytes = export_stock_report_to_pdf(
             title=report_title,
             subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
             mode="model",
             model_rows=[i.model_dump() for i in items],
-            filter_desc=" | ".join(filter_parts),
+            filter_desc=_model_filter_desc(),
         )
         return Response(
             content=pdf_bytes,
@@ -446,19 +466,12 @@ async def get_stock_by_model(
 
     if export == "xlsx":
         report_title = "Available Stock by Model Report" if available_only else "Stock by Model Report"
-        filter_parts = ["Available Only" if available_only else "All Models"]
-        if category_id and items:
-            filter_parts.append(f"Category: {items[0].category_name}")
-        if product_id and items:
-            filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
-        if search and search.strip():
-            filter_parts.append(f"Search: {search.strip()}")
         xlsx_bytes = export_stock_report_to_excel(
             title=report_title,
             subtitle=f"Godown Inventory Report  •  Exported by {current_user.full_name}",
             mode="model",
             model_rows=[i.model_dump() for i in items],
-            filter_desc=" | ".join(filter_parts),
+            filter_desc=_model_filter_desc(),
         )
         return Response(
             content=xlsx_bytes,

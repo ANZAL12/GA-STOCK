@@ -164,6 +164,7 @@ export const ReportsPage: React.FC = () => {
   // Model, Category & Search Filters
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [selectedProducts, setSelectedProducts] = useState<Product[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>("");
   const [availableOnlyPrint, setAvailableOnlyPrint] = useState<boolean>(true);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
@@ -204,6 +205,7 @@ export const ReportsPage: React.FC = () => {
   const [tableLoading, setTableLoading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
   const [stockByModel, setStockByModel] = useState<StockByModelItem[]>([]);
+  const [selectedTableProductIds, setSelectedTableProductIds] = useState<string[]>([]);
   const [expandedSerialProducts, setExpandedSerialProducts] = useState<Record<string, boolean>>({});
   const [stockByCategory, setStockByCategory] = useState<StockByCategoryItem[]>([]);
   const [stockOutData, setStockOutData] = useState<StockOutReportItem[]>([]);
@@ -262,16 +264,26 @@ export const ReportsPage: React.FC = () => {
   const getGodownPayload = (): GodownPrintReportRequest => {
     const isStockReport =
       selectedReportType === "stock_by_model" || selectedReportType === "stock_by_category";
+    const hasMultiProducts = selectedReportType === "stock_by_model" && selectedProducts.length > 0;
     return {
       report_type: selectedReportType,
-      category_id: isStockReport ? selectedCategory || null : null,
-      product_id: selectedReportType === "stock_by_category" ? null : selectedProduct?.id || null,
+      category_id: isStockReport && !hasMultiProducts ? selectedCategory || null : null,
+      product_id: selectedReportType === "stock_by_category" || hasMultiProducts ? null : selectedProduct?.id || null,
+      product_ids: hasMultiProducts ? selectedProducts.map((p) => p.id) : null,
       shop_id: selectedShop?.id || null,
       date_from: isStockReport ? null : dateFrom || null,
       date_to: isStockReport ? null : dateTo || null,
       inward_type: selectedReportType === "today_inward_serials" ? selectedInwardType || null : null,
       available_only: isStockReport ? availableOnlyPrint : false,
     };
+  };
+
+  const toggleSelectedProduct = (product: Product) => {
+    setSelectedProducts((prev) =>
+      prev.some((p) => p.id === product.id)
+        ? prev.filter((p) => p.id !== product.id)
+        : [...prev, product]
+    );
   };
 
   const getActiveReportConfig = () => {
@@ -398,22 +410,29 @@ export const ReportsPage: React.FC = () => {
     }
   };
 
-  // Filtered Products for Model Search Dropdown
+  // Filtered Products for Model Search Dropdown & Multi-Select Checklist
   const matchingProducts = (() => {
     const raw = modelSearchQuery.trim();
-    if (!raw) return [];
-    const tokens = raw.toLowerCase().split(/\s+/).filter(Boolean);
-    const normRaw = raw.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const isStockByModel = selectedReportType === "stock_by_model";
+    if (!raw && !isStockByModel) return [];
+
+    const tokens = raw ? raw.toLowerCase().split(/\s+/).filter(Boolean) : [];
+    const normRaw = raw ? raw.toLowerCase().replace(/[^a-z0-9]/g, "") : "";
 
     return products
       .filter((p) => {
-        const fullText = `${p.brand || ""} ${p.model || ""} ${p.name || ""}`.toLowerCase();
+        if (isStockByModel) {
+          if (availableOnlyPrint && (p.current_stock_qty ?? 0) <= 0) return false;
+          if (selectedCategory && p.category_id !== selectedCategory) return false;
+        }
+        if (tokens.length === 0) return true;
+        const fullText = `${p.brand || ""} ${p.model || ""} ${p.name || ""} ${p.category_name || ""}`.toLowerCase();
         const normText = fullText.replace(/[^a-z0-9]/g, "");
         const allTokensMatch = tokens.every((t) => fullText.includes(t));
         const normMatch = normRaw ? normText.includes(normRaw) : false;
         return allTokensMatch || normMatch;
       })
-      .slice(0, 10);
+      .slice(0, isStockByModel ? 60 : 10);
   })();
 
   // -------------------------------------------------------------
@@ -515,9 +534,13 @@ export const ReportsPage: React.FC = () => {
         endpoint = "/reports/stock-by-model";
         const catId = overrideTab ? selectedCategory : tableCategory;
         const avail = overrideTab ? availableOnlyPrint : tableAvailableOnly;
-        if (catId) params.append("category_id", catId);
-        if (overrideTab && selectedProduct?.id) params.append("product_id", selectedProduct.id);
-        if (!overrideTab && tableModelSearch.trim()) params.append("search", tableModelSearch.trim());
+        if (!overrideTab && selectedTableProductIds.length > 0) {
+          selectedTableProductIds.forEach((pid) => params.append("product_ids", pid));
+        } else {
+          if (catId) params.append("category_id", catId);
+          if (overrideTab && selectedProduct?.id) params.append("product_id", selectedProduct.id);
+          if (!overrideTab && tableModelSearch.trim()) params.append("search", tableModelSearch.trim());
+        }
         params.append("available_only", avail ? "true" : "false");
       } else if (targetTab === "stock_by_category") {
         endpoint = "/reports/stock-by-category";
@@ -756,10 +779,23 @@ export const ReportsPage: React.FC = () => {
 
                 {/* 1. MODEL SEARCH & FILTER (for today inward & stock by model) */}
                 {(selectedReportType === "today_inward_serials" || selectedReportType === "stock_by_model") && (
-                  <div className="space-y-2">
-                    <label className="block text-xs font-bold text-slate-700">
-                      Filter by Product Model:
-                    </label>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        {selectedReportType === "stock_by_model"
+                          ? "Select Product Models (Same or Different Categories):"
+                          : "Filter by Product Model:"}
+                      </label>
+                      {selectedReportType === "stock_by_model" && selectedProducts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedProducts([])}
+                          className="text-[11px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
+                        >
+                          Clear All ({selectedProducts.length})
+                        </button>
+                      )}
+                    </div>
 
                     {/* Search Input */}
                     <div className="relative">
@@ -768,11 +804,12 @@ export const ReportsPage: React.FC = () => {
                         type="text"
                         value={modelSearchQuery}
                         onChange={(e) => setModelSearchQuery(e.target.value.toUpperCase())}
-                        placeholder="Search model, brand (e.g. Haier, 183V)..."
+                        placeholder="Search model, brand, category (e.g. Haier, 183V)..."
                         className="w-full pl-8.5 pr-8 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#3C3489]/20 focus:border-[#3C3489] uppercase font-mono font-bold text-slate-800"
                       />
                       {modelSearchQuery && (
                         <button
+                          type="button"
                           onClick={() => setModelSearchQuery("")}
                           className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                         >
@@ -781,62 +818,175 @@ export const ReportsPage: React.FC = () => {
                       )}
                     </div>
 
-                    {/* Dropdown Suggestions */}
-                    {modelSearchQuery && (
-                      <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100 text-xs">
-                        {matchingProducts.length === 0 ? (
-                          <div className="p-3 text-center text-slate-400 text-xs">
-                            No models found matching "{modelSearchQuery}"
+                    {selectedReportType === "stock_by_model" ? (
+                      <>
+                        {/* Multi-select Checklist */}
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                          <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                            <span>
+                              {matchingProducts.length} matching {availableOnlyPrint ? "in-stock " : ""}model{matchingProducts.length === 1 ? "" : "s"}
+                            </span>
+                            {matchingProducts.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const allVisibleSelected = matchingProducts.every((mp) =>
+                                    selectedProducts.some((sp) => sp.id === mp.id)
+                                  );
+                                  if (allVisibleSelected) {
+                                    const visIds = new Set(matchingProducts.map((mp) => mp.id));
+                                    setSelectedProducts((prev) => prev.filter((sp) => !visIds.has(sp.id)));
+                                  } else {
+                                    setSelectedProducts((prev) => {
+                                      const existingIds = new Set(prev.map((sp) => sp.id));
+                                      return [...prev, ...matchingProducts.filter((mp) => !existingIds.has(mp.id))];
+                                    });
+                                  }
+                                }}
+                                className="text-[#3C3489] hover:underline cursor-pointer font-bold"
+                              >
+                                {matchingProducts.every((mp) => selectedProducts.some((sp) => sp.id === mp.id))
+                                  ? "Deselect Visible"
+                                  : "Select All Visible"}
+                              </button>
+                            )}
+                          </div>
+                          <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 text-xs">
+                            {matchingProducts.length === 0 ? (
+                              <div className="p-3 text-center text-slate-400 text-xs">
+                                No matching models found
+                              </div>
+                            ) : (
+                              matchingProducts.map((p) => {
+                                const isChecked = selectedProducts.some((sp) => sp.id === p.id);
+                                return (
+                                  <label
+                                    key={p.id}
+                                    className={`p-2.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                      isChecked ? "bg-indigo-50/70" : "hover:bg-slate-50"
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        onChange={() => toggleSelectedProduct(p)}
+                                        className="w-3.5 h-3.5 accent-[#3C3489] rounded shrink-0 cursor-pointer"
+                                      />
+                                      <div className="min-w-0">
+                                        <span className="font-bold text-slate-900 block truncate">
+                                          {p.brand} {p.model}
+                                        </span>
+                                        <span className="text-[11px] text-slate-500 block truncate">
+                                          {p.category_name || "Uncategorized"}{p.name && p.name !== p.model ? ` · ${p.name}` : ""}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold shrink-0">
+                                      Qty: {p.current_stock_qty}
+                                    </span>
+                                  </label>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Selected Items Chips (Across Any Categories) */}
+                        {selectedProducts.length > 0 ? (
+                          <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 space-y-2">
+                            <div className="flex items-center justify-between text-[11px] font-bold text-indigo-950">
+                              <span>{selectedProducts.length} stock item{selectedProducts.length === 1 ? "" : "s"} selected</span>
+                              <span className="text-indigo-700 font-medium">Switch category above to add more</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {selectedProducts.map((sp) => (
+                                <span
+                                  key={sp.id}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white border border-indigo-200 text-[11px] font-bold text-indigo-950 shadow-xs"
+                                >
+                                  <span>{sp.brand} {sp.model}</span>
+                                  <span className="text-[10px] font-medium text-slate-500">
+                                    ({sp.category_name || "Cat"})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSelectedProduct(sp)}
+                                    className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                                    title="Remove item"
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
                           </div>
                         ) : (
-                          matchingProducts.map((p) => (
-                            <div
-                              key={p.id}
-                              onClick={() => {
-                                setSelectedProduct(p);
-                                setModelSearchQuery("");
-                              }}
-                              className="p-2.5 hover:bg-indigo-50/70 transition-colors cursor-pointer flex items-center justify-between"
-                            >
-                              <div>
-                                <span className="font-bold text-slate-900">{p.brand} {p.model}</span>
-                                <span className="text-[11px] text-slate-500 block">{p.name}</span>
+                          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center gap-2">
+                            <Layers size={14} className="text-slate-400 shrink-0" />
+                            <span>No specific models ticked — report includes all matching {selectedCategory ? "category " : ""}models</span>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {/* Single-Select Dropdown Suggestions (for today_inward_serials) */}
+                        {modelSearchQuery && (
+                          <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100 text-xs">
+                            {matchingProducts.length === 0 ? (
+                              <div className="p-3 text-center text-slate-400 text-xs">
+                                No models found matching "{modelSearchQuery}"
                               </div>
-                              <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold uppercase">
-                                Select
+                            ) : (
+                              matchingProducts.map((p) => (
+                                <div
+                                  key={p.id}
+                                  onClick={() => {
+                                    setSelectedProduct(p);
+                                    setModelSearchQuery("");
+                                  }}
+                                  className="p-2.5 hover:bg-indigo-50/70 transition-colors cursor-pointer flex items-center justify-between"
+                                >
+                                  <div>
+                                    <span className="font-bold text-slate-900">{p.brand} {p.model}</span>
+                                    <span className="text-[11px] text-slate-500 block">{p.name}</span>
+                                  </div>
+                                  <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold uppercase">
+                                    Select
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+
+                        {selectedProduct ? (
+                          <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-between gap-2">
+                            <div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-indigo-600" />
+                                <span className="text-xs font-bold text-indigo-950">
+                                  {selectedProduct.brand} {selectedProduct.model}
+                                </span>
+                              </div>
+                              <span className="text-[11px] text-indigo-700 block mt-0.5">
+                                {selectedProduct.name}
                               </span>
                             </div>
-                          ))
-                        )}
-                      </div>
-                    )}
-
-                    {/* Selected Product Pill or All Models Notice */}
-                    {selectedProduct ? (
-                      <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-between gap-2">
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <span className="w-2 h-2 rounded-full bg-indigo-600" />
-                            <span className="text-xs font-bold text-indigo-950">
-                              {selectedProduct.brand} {selectedProduct.model}
-                            </span>
+                            <button
+                              onClick={() => setSelectedProduct(null)}
+                              className="px-2 py-1 rounded-lg bg-white border border-indigo-200 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100/60 cursor-pointer shadow-xs"
+                            >
+                              Show All
+                            </button>
                           </div>
-                          <span className="text-[11px] text-indigo-700 block mt-0.5">
-                            {selectedProduct.name}
-                          </span>
-                        </div>
-                        <button
-                          onClick={() => setSelectedProduct(null)}
-                          className="px-2 py-1 rounded-lg bg-white border border-indigo-200 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100/60 cursor-pointer shadow-xs"
-                        >
-                          Show All
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center gap-2">
-                        <Layers size={14} className="text-slate-400 shrink-0" />
-                        <span>All Models Selected (Report groups serials by model)</span>
-                      </div>
+                        ) : (
+                          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center gap-2">
+                            <Layers size={14} className="text-slate-400 shrink-0" />
+                            <span>All Models Selected (Report groups serials by model)</span>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
@@ -1209,6 +1359,15 @@ export const ReportsPage: React.FC = () => {
                 <div className="ml-auto flex items-center gap-2 text-[11px] font-semibold text-slate-600">
                   {activeTab === "stock_by_model" ? (
                     <>
+                      {selectedTableProductIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTableProductIds([])}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 text-[#3C3489] border border-indigo-200 hover:bg-indigo-100 cursor-pointer font-bold"
+                        >
+                          Selected: {selectedTableProductIds.length} (Clear)
+                        </button>
+                      )}
                       <span className="px-2.5 py-1 rounded-lg bg-slate-100">
                         {stockByModel.length} models
                       </span>
@@ -1359,6 +1518,29 @@ export const ReportsPage: React.FC = () => {
                     <>
                       <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase text-[10px] tracking-wider">
                         <tr>
+                          <th className="py-3 px-3 w-10 text-center">
+                            <input
+                              type="checkbox"
+                              checked={
+                                stockByModel.length > 0 &&
+                                stockByModel.every((i) => selectedTableProductIds.includes(i.product_id))
+                              }
+                              onChange={() => {
+                                const visibleIds = stockByModel.map((i) => i.product_id);
+                                const allSel =
+                                  visibleIds.length > 0 &&
+                                  visibleIds.every((id) => selectedTableProductIds.includes(id));
+                                if (allSel) {
+                                  const visSet = new Set(visibleIds);
+                                  setSelectedTableProductIds((prev) => prev.filter((id) => !visSet.has(id)));
+                                } else {
+                                  setSelectedTableProductIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                                }
+                              }}
+                              className="w-3.5 h-3.5 accent-[#3C3489] rounded cursor-pointer"
+                              title="Select / Deselect visible rows for export"
+                            />
+                          </th>
                           <th className="py-3 px-4">Product Name</th>
                           <th className="py-3 px-4">Brand &amp; Model</th>
                           <th className="py-3 px-4">Category</th>
@@ -1377,8 +1559,26 @@ export const ReportsPage: React.FC = () => {
                           const serials = item.available_serials || [];
                           const isExpanded = !!expandedSerialProducts[item.product_id];
                           const visibleSerials = isExpanded ? serials : serials.slice(0, 6);
+                          const isRowSelected = selectedTableProductIds.includes(item.product_id);
                           return (
-                            <tr key={item.product_id} className="hover:bg-slate-50/70 align-top">
+                            <tr
+                              key={item.product_id}
+                              className={`align-top ${isRowSelected ? "bg-indigo-50/50" : "hover:bg-slate-50/70"}`}
+                            >
+                              <td className="py-3 px-3 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={isRowSelected}
+                                  onChange={() =>
+                                    setSelectedTableProductIds((prev) =>
+                                      prev.includes(item.product_id)
+                                        ? prev.filter((id) => id !== item.product_id)
+                                        : [...prev, item.product_id]
+                                    )
+                                  }
+                                  className="w-3.5 h-3.5 accent-[#3C3489] rounded cursor-pointer"
+                                />
+                              </td>
                               <td className="py-3 px-4 font-bold text-slate-900">{item.name}</td>
                               <td className="py-3 px-4 font-mono">{item.brand} {item.model}</td>
                               <td className="py-3 px-4 text-slate-500">{item.category_name}</td>
@@ -1428,7 +1628,7 @@ export const ReportsPage: React.FC = () => {
                         })}
                         {stockByModel.length === 0 && (
                           <tr>
-                            <td colSpan={11} className="py-10 text-center text-slate-400">
+                            <td colSpan={12} className="py-10 text-center text-slate-400">
                               No models matched the selected filters.
                             </td>
                           </tr>

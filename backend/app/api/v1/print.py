@@ -48,8 +48,10 @@ class PrintReportRequest(BaseModel):
     )
     printer_name: Optional[str] = Field(None, description="Office PC printer name. If null, default is used.")
     category_id: Optional[uuid.UUID] = None
+    category_ids: Optional[list[uuid.UUID]] = None
     shop_id: Optional[uuid.UUID] = None
     product_id: Optional[uuid.UUID] = None
+    product_ids: Optional[list[uuid.UUID]] = None
     date_from: Optional[date] = None
     date_to: Optional[date] = None
     inward_type: Optional[str] = None
@@ -203,14 +205,22 @@ async def _collect_godown_report_data(
         items = await query_stock_by_model_items(
             db,
             category_id=payload.category_id,
+            category_ids=payload.category_ids,
             product_id=payload.product_id,
+            product_ids=payload.product_ids,
             available_only=payload.available_only,
             include_serials=True,
         )
+        selected_pids_count = len(set([*(payload.product_ids or []), *([payload.product_id] if payload.product_id else [])]))
+        selected_cids_count = len(set([*(payload.category_ids or []), *([payload.category_id] if payload.category_id else [])]))
         filter_parts = ["Available Only" if payload.available_only else "All Models"]
-        if payload.category_id and items:
+        if selected_cids_count > 1:
+            filter_parts.append(f"{selected_cids_count} Categories")
+        elif selected_cids_count == 1 and items:
             filter_parts.append(f"Category: {items[0].category_name}")
-        if payload.product_id and items:
+        if selected_pids_count > 1:
+            filter_parts.append(f"{len(items)} Selected Models")
+        elif selected_pids_count == 1 and items:
             filter_parts.append(f"Model: {items[0].brand} {items[0].model}")
         return {
             "kind": "stock",
@@ -228,11 +238,13 @@ async def _collect_godown_report_data(
         cat_items = await query_stock_by_category_items(
             db,
             category_id=payload.category_id,
+            category_ids=payload.category_ids,
             available_only=payload.available_only,
         )
         model_items = await query_stock_by_model_items(
             db,
             category_id=payload.category_id,
+            category_ids=payload.category_ids,
             available_only=payload.available_only,
             include_serials=True,
         )
