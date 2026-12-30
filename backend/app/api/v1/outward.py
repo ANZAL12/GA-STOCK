@@ -2690,10 +2690,21 @@ async def update_outward_bill_line(
         old_sn_res = await db.execute(
             select(SerialNumber).where(
                 SerialNumber.product_id == batch.product_id,
-                func.upper(SerialNumber.serial_number) == clean_old_serial,
+                func.upper(func.trim(SerialNumber.serial_number)) == clean_old_serial,
             ).with_for_update()
         )
         old_sn = old_sn_res.scalars().first()
+        if not old_sn:
+            old_sn_res = await db.execute(
+                select(SerialNumber).where(
+                    func.upper(func.trim(SerialNumber.serial_number)) == clean_old_serial,
+                ).with_for_update()
+            )
+            old_sn = old_sn_res.scalars().first()
+
+    old_prod = product
+    if was_matched and old_sn and old_sn.product_id != batch.product_id:
+        old_prod = await db.get(Product, old_sn.product_id, with_for_update=True)
 
     if old_sn:
         old_sn.status = SerialStatus.available
@@ -2711,16 +2722,58 @@ async def update_outward_bill_line(
             remarks=f"Replaced by '{clean_new_serial}' in bill '{batch.bill_number or ''}' edit by admin {admin.full_name}. Returned to warehouse stock.",
         )
         db.add(hist_old)
+        await db.flush()
+    elif not was_matched:
+        # Remove superseded unmatched history entry for the replaced serial on this bill
+        await db.execute(
+            delete(SerialHistory).where(
+                SerialHistory.serial_number_id.is_(None),
+                SerialHistory.outward_batch_id == batch.id,
+                func.upper(func.trim(SerialHistory.serial_text)) == clean_old_serial,
+                SerialHistory.action == HistoryAction.dispatched_unmatched,
+            )
+        )
 
-    # 7. Check if new serial matches in-stock serial for this model
+    # 7. Check if new serial matches available stock (prefer bill model, fallback across any model in warehouse)
     new_sn_res = await db.execute(
         select(SerialNumber).where(
             SerialNumber.product_id == batch.product_id,
-            func.upper(SerialNumber.serial_number) == clean_new_serial,
+            func.upper(func.trim(SerialNumber.serial_number)) == clean_new_serial,
             SerialNumber.status == SerialStatus.available,
         ).with_for_update()
     )
     new_sn = new_sn_res.scalars().first()
+    if not new_sn:
+        new_sn_res = await db.execute(
+            select(SerialNumber).where(
+                func.upper(func.trim(SerialNumber.serial_number)) == clean_new_serial,
+                SerialNumber.status == SerialStatus.available,
+            ).with_for_update()
+        )
+        new_sn = new_sn_res.scalars().first()
+
+    if not new_sn:
+        dispatched_res = await db.execute(
+            select(SerialNumber).where(
+                func.upper(func.trim(SerialNumber.serial_number)) == clean_new_serial,
+                SerialNumber.status == SerialStatus.dispatched,
+            )
+        )
+        already_dispatched = dispatched_res.scalars().first()
+        if already_dispatched:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Serial '{clean_new_serial}' is already dispatched and cannot be assigned to this bill.",
+            )
+
+    new_prod = None
+    if new_sn:
+        if new_sn.product_id == batch.product_id:
+            new_prod = product
+        elif old_prod and new_sn.product_id == old_prod.id:
+            new_prod = old_prod
+        else:
+            new_prod = await db.get(Product, new_sn.product_id, with_for_update=True)
 
     is_now_matched = new_sn is not None
 
@@ -2752,15 +2805,17 @@ async def update_outward_bill_line(
         db.add(hist_new)
 
         # Stock count adjustment:
-        # If previous was NOT matched and new IS matched -> stock must be reduced
         if not was_matched:
             batch.matched_count += 1
             batch.unmatched_count = max(0, batch.unmatched_count - 1)
-            if product:
-                product.current_stock_qty = max(0, product.current_stock_qty - 1)
-        # If previous WAS matched and new IS matched -> old returned, new dispatched -> net stock count delta is 0
+            if new_prod:
+                new_prod.current_stock_qty = max(0, new_prod.current_stock_qty - 1)
+        elif old_prod and new_prod and old_prod.id != new_prod.id:
+            # Cross-model swap: old returned to old_prod (+1), new dispatched from new_prod (-1)
+            old_prod.current_stock_qty += 1
+            new_prod.current_stock_qty = max(0, new_prod.current_stock_qty - 1)
     else:
-        # Not in available stock for this model -> Recorded only
+        # Not in available stock -> Recorded only
         line.serial_text = clean_new_serial
         line.serial_number_id = None
         line.is_matched = False
@@ -2786,8 +2841,8 @@ async def update_outward_bill_line(
         if was_matched:
             batch.matched_count = max(0, batch.matched_count - 1)
             batch.unmatched_count += 1
-            if product:
-                product.current_stock_qty += 1
+            if old_prod:
+                old_prod.current_stock_qty += 1
         # If previous was NOT matched and new is NOT matched -> net stock delta is 0
 
     # 8. Audit Log
@@ -2815,6 +2870,10 @@ async def update_outward_bill_line(
     await db.refresh(batch)
     if product:
         await db.refresh(product)
+    if old_prod and (not product or old_prod.id != product.id):
+        await db.refresh(old_prod)
+    if new_prod and (not product or new_prod.id != product.id) and (not old_prod or new_prod.id != old_prod.id):
+        await db.refresh(new_prod)
 
     # 9. Real-time broadcast
     await ws_manager.broadcast("stock_updated", {
@@ -2827,6 +2886,18 @@ async def update_outward_bill_line(
         "is_matched": is_now_matched,
         "new_stock_qty": product.current_stock_qty if product else 0,
     })
+    for extra_prod in (old_prod, new_prod):
+        if extra_prod and extra_prod.id != batch.product_id:
+            await ws_manager.broadcast("stock_updated", {
+                "type": "bill_serial_edited",
+                "bill_number": batch.bill_number,
+                "line_id": str(line.id),
+                "product_id": str(extra_prod.id),
+                "old_serial": clean_old_serial,
+                "new_serial": clean_new_serial,
+                "is_matched": is_now_matched,
+                "new_stock_qty": extra_prod.current_stock_qty,
+            })
 
     lbl = "Matched" if line.is_matched else "Recorded only"
     msg = (
@@ -2918,7 +2989,14 @@ async def delete_outward_bill_line(
             sn_res = await db.execute(
                 select(SerialNumber).where(
                     SerialNumber.product_id == batch.product_id,
-                    func.upper(SerialNumber.serial_number) == clean_serial,
+                    func.upper(func.trim(SerialNumber.serial_number)) == clean_serial,
+                ).with_for_update()
+            )
+            sn = sn_res.scalars().first()
+        if not sn:
+            sn_res = await db.execute(
+                select(SerialNumber).where(
+                    func.upper(func.trim(SerialNumber.serial_number)) == clean_serial,
                 ).with_for_update()
             )
             sn = sn_res.scalars().first()
@@ -2941,8 +3019,11 @@ async def delete_outward_bill_line(
             )
             db.add(hist_ret)
 
-        if product:
-            product.current_stock_qty += 1
+        restore_prod = product
+        if sn and sn.product_id != batch.product_id:
+            restore_prod = await db.get(Product, sn.product_id, with_for_update=True)
+        if restore_prod:
+            restore_prod.current_stock_qty += 1
 
         action_taken = "returned_to_inward_stock"
         msg = f"Matched serial '{clean_serial}' deleted from bill and returned to warehouse inward stock."
