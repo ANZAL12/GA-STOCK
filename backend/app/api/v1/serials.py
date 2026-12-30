@@ -633,12 +633,15 @@ async def lookup_serial(
                 )
             )
 
-        unm_has_dmg = any(
-            h.from_status == SerialStatus.damaged
-            or h.to_status == SerialStatus.damaged
-            or (h.remarks and "damage" in h.remarks.lower())
-            for h in history_items
-        ) or (line.flag_reason and "damage" in line.flag_reason.lower())
+        unm_has_dmg = bool(
+            any(
+                h.from_status == SerialStatus.damaged
+                or h.to_status == SerialStatus.damaged
+                or (h.remarks and "damage" in h.remarks.lower())
+                for h in history_items
+            )
+            or (line.flag_reason and "damage" in line.flag_reason.lower())
+        )
 
         status_val = "available" if line.is_cancelled else "dispatched"
         status_lbl = "Recorded (Bill Cancelled)" if line.is_cancelled else "Recorded only"
@@ -660,7 +663,7 @@ async def lookup_serial(
             status_label=status_lbl,
             history=history_items,
             is_damaged=unm_has_dmg,
-            is_dispatched_damaged=unm_has_dmg,
+            is_dispatched_damaged=unm_has_dmg and not line.is_cancelled,
             flag_reason=line.flag_reason if unm_has_dmg else None,
         )
 
@@ -1371,13 +1374,29 @@ async def delete_serial(
             batch.quantity = max(0, batch.quantity - 1)
         await db.delete(inl)
 
-    # 2. Nullify outward lines referencing this serial
+    # 2. Nullify outward lines referencing this serial and sync parent batch counts
     outward_lines_res = await db.execute(
         select(OutwardLine).where(OutwardLine.serial_number_id == sn.id)
     )
+    affected_batch_ids = set()
     for outl in outward_lines_res.scalars().all():
         outl.serial_number_id = None
         outl.is_matched = False
+        affected_batch_ids.add(outl.batch_id)
+
+    if affected_batch_ids:
+        await db.flush()
+        for b_id in affected_batch_ids:
+            out_batch = await db.get(OutwardBatch, b_id, with_for_update=True)
+            if out_batch:
+                b_lines = (
+                    await db.execute(select(OutwardLine).where(OutwardLine.batch_id == b_id))
+                ).scalars().all()
+                out_batch.matched_count = sum(1 for l in b_lines if l.is_matched)
+                out_batch.unmatched_count = sum(
+                    1 for l in b_lines if not l.is_matched and not l.is_flagged_for_review
+                )
+                out_batch.flagged_count = sum(1 for l in b_lines if l.is_flagged_for_review)
 
     # 3. Delete serial history entries
     history_res = await db.execute(
