@@ -78,17 +78,17 @@ async def get_tally_status(
     global _last_status_cache, _last_status_time
     now = time.time()
     is_force = force_probe is True or str(force_probe).lower() in ("true", "1")
-    if not is_force and _last_status_cache is not None and (now - _last_status_time) < 20.0:
+    if not is_force and _last_status_cache is not None and (now - _last_status_time) < 60.0:
         return TallyStatusResponse(**_last_status_cache)
 
     cfg = await TallySyncService.get_or_create_config(db)
 
-    # Ultra-fast probe across configured Tally endpoints with 0.6s socket timeout
+    # Reuse cached endpoint probe unless force_probe=True so Settings/status refreshes don't ping Tally unnecessarily
     endpoints = TallySyncService.get_configured_endpoints(cfg)
-    probes = await TallyHttpClient.probe_endpoints(
+    probes = await TallySyncService._get_probe_results(
         endpoints,
-        timeout=0.6,
-        allow_unauthorized_retry=is_force,
+        force_probe=is_force,
+        timeout=1.5 if is_force else 1.0,
     )
     reachable = [p for p in probes if p[3]]
 

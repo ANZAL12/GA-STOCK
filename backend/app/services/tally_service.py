@@ -1282,10 +1282,13 @@ class TallySyncService:
     _verified_alter_keys: set[str] = set()
     _discovered_endpoints: List[Tuple[str, int, Optional[str]]] = []
     _last_discovery_at: float = 0.0
-    _PROBE_CACHE_TTL_SEC: float = 60.0
-    _EMPTY_COMPANY_PROBE_TTL_SEC: float = 60.0
+    _PROBE_CACHE_TTL_SEC: float = 180.0
+    _EMPTY_COMPANY_PROBE_TTL_SEC: float = 120.0
     _ENDPOINT_ERROR_COOLDOWN_SEC: float = 30.0
     _TIMEOUT_COOLDOWN_SEC: float = 180.0
+    _SLOW_RESPONSE_THRESHOLD_SEC: float = 3.0
+    _SLOW_RESPONSE_COOLDOWN_SEC: float = 60.0
+    _STOCK_ITEM_POLL_INTERVAL_SEC: float = 300.0
     _FULL_ALTER_SWEEP_SEC: float = 120.0
     _skipped_archived_logged: set[str] = set()
 
@@ -3491,18 +3494,18 @@ class TallySyncService:
                         else:
                             alter_id = None
 
-                    # When an incremental AlterID baseline exists and no explicit date range was requested,
-                    # query strictly by $AlterID > alter_id so newly created bills in older Tally company
-                    # periods (e.g. 2023-24 ending 2026-04-01) still sync immediately without pulling old bills.
-                    use_incremental_only = (
-                        not force_full
-                        and from_date is None
-                        and to_date is None
-                        and alter_id is not None
-                        and alter_id >= 0
-                    )
-                    req_from_date = None if use_incremental_only else (from_date or comp_default_from)
-                    req_to_date = None if use_incremental_only else eff_to_date
+                    # Always date-scope background voucher polls to a narrow recent window (last 7 days)
+                    # instead of scanning the entire financial year's vouchers on every poll.
+                    # Manual sync (force_full=False -> 10 days, force_full=True -> Apr 1) covers older dates.
+                    if force_full or from_date is not None or to_date is not None:
+                        req_from_date = from_date or comp_default_from
+                        req_to_date = eff_to_date
+                    elif alter_id is not None and alter_id >= 0:
+                        req_from_date = today - timedelta(days=7)
+                        req_to_date = today + timedelta(days=1)
+                    else:
+                        req_from_date = comp_default_from
+                        req_to_date = today + timedelta(days=1)
 
                     req_xml = TallyXmlBuilder.build_sales_vouchers_request(
                         company_name=comp,
@@ -3512,11 +3515,19 @@ class TallySyncService:
                         require_einvoice=require_einvoice,
                     )
                     try:
+                        req_started_at = time.time()
                         resp_xml = await TallyHttpClient.post_xml(
                             ep_host, ep_port, req_xml, ep_url, timeout=45.0
                         )
+                        req_elapsed = time.time() - req_started_at
                         if not record_empty_history:
                             cls._last_full_alter_poll_at[alter_key] = time.time()
+                            if not force_full and req_elapsed > cls._SLOW_RESPONSE_THRESHOLD_SEC:
+                                cls._endpoint_cooldown_until[base_url] = time.time() + cls._SLOW_RESPONSE_COOLDOWN_SEC
+                                logger.info(
+                                    f"[TallySync] Tally on {base_url} took {req_elapsed:.1f}s; backing off background polls for "
+                                    f"{int(cls._SLOW_RESPONSE_COOLDOWN_SEC)}s to prevent Tally UI lag."
+                                )
                     except Exception as e:
                         if isinstance(e, PermissionError):
                             cls._cached_probe_results = None
@@ -3785,10 +3796,11 @@ class TallyBackgroundWorker:
         logger.info("[TallyWorker] Background sync worker stopped.")
 
     async def _worker_loop(self):
-        # Wait 5 seconds after server startup so FastAPI/DB initialization settles before first Tally poll
-        await asyncio.sleep(5)
-        logger.info("[TallyWorker] Polling Tally hosts (bills & new models via lightweight AlterID)...")
-        bill_poll_sec = max(getattr(settings, "tally_sync_interval_seconds", 8) or 8, 5)
+        # Wait 10 seconds after server startup so FastAPI/DB initialization settles before first Tally poll
+        await asyncio.sleep(10)
+        logger.info("[TallyWorker] Polling Tally hosts gently (date-scoped bills + 5m new-model check)...")
+        bill_poll_sec = max(getattr(settings, "tally_sync_interval_seconds", 25) or 25, 15)
+        last_stock_item_poll_at = 0.0
         while self._is_running:
             sleep_time = bill_poll_sec
             try:
@@ -3807,19 +3819,23 @@ class TallyBackgroundWorker:
                         )
                         if all_unauthorized:
                             # Strictly stop background fetching while Tally reports Unauthorized Access
-                            sleep_time = 15
+                            sleep_time = 30
                         else:
                             async with self._lock:
                                 self._is_syncing = True
                                 try:
-                                    # 1. Fetch newly generated sales bills immediately (~0.05-0.2s via in-memory AlterID index check)
+                                    # 1. Fetch newly generated sales bills (last 7 days + AlterID filter)
                                     await TallySyncService.perform_sync(
                                         session,
                                         source="DIRECT_HTTP",
                                         record_empty_history=False,
                                     )
-                                    # 2. Detect newly created Tally models (e.g. from Purchase bills) via StockItem AlterID (~0.2s idle)
-                                    await TallySyncService.sync_new_stock_items_incremental(session)
+                                    # 2. Check newly created Tally StockItems only every 5 minutes (not every poll!)
+                                    now_ts = time.time()
+                                    if (now_ts - last_stock_item_poll_at) >= TallySyncService._STOCK_ITEM_POLL_INTERVAL_SEC:
+                                        last_stock_item_poll_at = now_ts
+                                        await asyncio.sleep(0.5)
+                                        await TallySyncService.sync_new_stock_items_incremental(session)
                                 except Exception as e:
                                     logger.debug(f"[TallyWorker] Background sync tick: {e}")
                                 finally:
@@ -3827,7 +3843,7 @@ class TallyBackgroundWorker:
                             sleep_time = bill_poll_sec
                     else:
                         # Auto-sync stopped or all instances disabled: idle sleep without polling Tally
-                        sleep_time = 15
+                        sleep_time = 20
             except asyncio.CancelledError:
                 break
             except Exception as e:

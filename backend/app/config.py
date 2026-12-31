@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     tally_company_name: str | None = None
     tally_auto_sync: bool = True
     tally_sync_interval_minutes: int = 60
-    tally_sync_interval_seconds: int = 8  # Fast 8s check for newly created bills via lightweight AlterID
+    tally_sync_interval_seconds: int = 25  # Gentle 25s check for newly created bills via date-scoped AlterID
     tally_stock_sync_interval_seconds: int = 3600  # 1 hour relaxed interval for heavy stock ClosingBalance calculations
     tally_agent_token: str = "ga-tally-secret-2026"
 
